@@ -25,12 +25,17 @@ How it works:
   is never looked up online twice.
 - Probes each device on common web ports (80, 443, 8080, 8443) to flag
   ones that look like they're hosting a web page (e.g. router/printer/
-  camera admin UIs). Check "Only show devices with a web page" to filter
-  the results down to just those.
+  camera admin UIs), plus a few ports that say what a device is (Android
+  TV pairing, Google Cast, RTSP cameras, SSH...). The "Web pages" chip
+  filters the results down to devices with a web page.
 - For each device with a web server, reads the page's <title> (from the
   same URL double-clicking the row opens) into the Web Page column, so you
   can see what you're about to open. Certificate checks are skipped since
   device admin pages are almost always self-signed.
+- Remembers each subnet's last scan (scan_history.json), so the next scan
+  can mark devices that are new or gone since, and when each was first seen.
+- Click a device for its details and next steps (watch its IP, read an
+  Android TV's public key, open its web page); Export CSV saves the list.
 
 Uses the vendored customtkinter package in vendor/ for its UI, plus the
 rest of the Python standard library. Works on Windows and macOS.
@@ -53,11 +58,14 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
+import csv
 import tkinter as tk
-from tkinter import ttk, messagebox
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from pandora_theme import ctk, palette, font, FONT_FAMILY, set_window_icon, STATE_DIR, IS_MAC, SUBPROCESS_FLAGS
+import pandora_ui as ui
+from pandora_theme import ctk, palette, font, mono_font, FONT_FAMILY, STATE_DIR, IS_MAC, SUBPROCESS_FLAGS
 
 PING_TIMEOUT_MS = 300
 MAX_WORKERS = 100
@@ -68,7 +76,11 @@ VENDOR_REQUEST_DELAY = 1.1  # stay under the free API's ~1 req/sec rate limit
 VENDOR_RATE_LIMIT_RETRY_DELAY = 2.0
 VENDOR_CACHE_FILE = os.path.join(STATE_DIR, "vendor_cache.json")
 WEB_PORTS = (80, 443, 8080, 8443)
+# Also probed, since they say what a device is: SSH/Telnet, RTSP cameras,
+# MQTT, Android TV remote/pairing, and Google Cast.
+PROBE_PORTS = WEB_PORTS + (22, 23, 554, 1883, 6466, 6467, 8008, 8009)
 WEB_CHECK_TIMEOUT = 0.5
+HISTORY_FILE = os.path.join(STATE_DIR, "scan_history.json")
 
 # Small set of high-confidence prefixes seen constantly on dev/home networks
 # (mostly virtualization). Anything else falls through to the online API.
@@ -140,14 +152,28 @@ def get_adapters_mac() -> list:
         inet_match = re.search(r"\binet (\d{1,3}(?:\.\d{1,3}){3}) netmask (0x[0-9a-fA-F]+)", block)
         if not inet_match:
             continue
+        ether_match = re.search(r"\bether ([0-9a-fA-F:]{11,17})", block)
 
         adapters.append({
             "name": hardware_names.get(device, device),
             "ip": inet_match.group(1),
             "mask": _hex_netmask_to_dotted(inet_match.group(2)),
+            "description": hardware_names.get(device, device),
+            "gateway": _mac_interface_router(device),
+            "mac": normalize_mac(ether_match.group(1)) if ether_match else "",
         })
 
     return adapters
+
+
+def _mac_interface_router(device: str) -> str:
+    try:
+        output = subprocess.run(
+            ["ipconfig", "getoption", device, "router"], capture_output=True, text=True, timeout=3, **SUBPROCESS_FLAGS
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return output if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", output) else ""
 
 
 def get_adapters_windows() -> list:
@@ -169,10 +195,21 @@ def get_adapters_windows() -> list:
         if not (ip_match and mask_match):
             continue
 
+        description_match = re.search(r"Description[.\s]*:\s*(.+?)\s*$", block, re.MULTILINE)
+        # The gateway line may list an IPv6 address first, with the IPv4 one
+        # on a continuation line below it.
+        gateway_match = re.search(
+            r"Default Gateway[.\s]*:(?:\s*[0-9a-fA-F:%.]*[:%][0-9a-fA-F:%]*)*\s*(\d{1,3}(?:\.\d{1,3}){3})", block
+        )
+        physical_match = re.search(r"Physical Address[.\s]*:\s*([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})", block)
+
         adapters.append({
             "name": header.group(1).strip(),
             "ip": ip_match.group(1),
             "mask": mask_match.group(1),
+            "description": description_match.group(1) if description_match else "",
+            "gateway": gateway_match.group(1) if gateway_match else "",
+            "mac": normalize_mac(physical_match.group(1)) if physical_match else "",
         })
 
     return adapters
@@ -377,9 +414,9 @@ def fetch_page_title(url: str) -> str:
 
 
 def resolve_web_servers(ips: list, gui_queue) -> None:
-    pending_ports = {ip: set(WEB_PORTS) for ip in ips}
+    pending_ports = {ip: set(PROBE_PORTS) for ip in ips}
     open_ports = {ip: [] for ip in ips}
-    pairs = [(ip, port) for ip in ips for port in WEB_PORTS]
+    pairs = [(ip, port) for ip in ips for port in PROBE_PORTS]
     total = len(ips)
     devices_done = 0
 
@@ -392,12 +429,15 @@ def resolve_web_servers(ips: list, gui_queue) -> None:
             pending_ports[ip].discard(port)
             if not pending_ports[ip]:
                 devices_done += 1
-                gui_queue.put(("field", (ip, "web", sorted(open_ports[ip]))))
-                gui_queue.put(("progress", ("Checking for web servers", devices_done, total)))
+                ports = sorted(open_ports[ip])
+                gui_queue.put(("field", (ip, "ports", ports)))
+                gui_queue.put(("field", (ip, "web", [port for port in ports if port in WEB_PORTS])))
+                gui_queue.put(("progress", ("Checking open ports", devices_done, total)))
 
     # Read each detected page's <title> from the same URL double-clicking
     # the row opens, so the table shows what that click leads to.
-    urls = {ip: build_web_url(ip, ports) for ip, ports in open_ports.items() if ports}
+    web_ports = {ip: [port for port in ports if port in WEB_PORTS] for ip, ports in open_ports.items()}
+    urls = {ip: build_web_url(ip, ports) for ip, ports in web_ports.items() if ports}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {pool.submit(fetch_page_title, url): ip for ip, url in urls.items()}
         for completed, future in enumerate(as_completed(futures), start=1):
@@ -492,315 +532,760 @@ def resolve_vendors(ip_by_mac: dict, gui_queue) -> None:
         save_vendor_cache(disk_cache)
 
 
-def configure_treeview_style() -> str:
-    style = ttk.Style()
-    style.theme_use("clam")
-
-    style.configure(
-        "Pandora.Treeview",
-        background=palette.surface,
-        fieldbackground=palette.surface,
-        foreground=palette.text,
-        bordercolor=palette.surface,
-        borderwidth=0,
-        rowheight=26,
-        font=(FONT_FAMILY, 10),
-    )
-    style.map(
-        "Pandora.Treeview",
-        background=[("selected", palette.accent)],
-        foreground=[("selected", "#ffffff")],
-    )
-    style.configure(
-        "Pandora.Treeview.Heading",
-        background=palette.surface_alt,
-        foreground=palette.text,
-        borderwidth=0,
-        relief="flat",
-        font=(FONT_FAMILY, 10, "bold"),
-    )
-    style.map("Pandora.Treeview.Heading", background=[("active", palette.surface_alt)])
-
-    style.configure(
-        "Pandora.Vertical.TScrollbar",
-        background=palette.surface_alt,
-        troughcolor=palette.surface,
-        bordercolor=palette.surface,
-        arrowcolor=palette.text_muted,
-        relief="flat",
-    )
-    return "Pandora.Treeview"
+def subnet_for_adapter(adapter: dict) -> ipaddress.IPv4Network:
+    """The subnet to scan for an adapter: its whole network, or the /24 this
+    PC is in when that network is too big to sweep at once."""
+    network = ipaddress.ip_network(f"{adapter['ip']}/{adapter['mask']}", strict=False)
+    if network.num_addresses - 2 > MAX_HOSTS:
+        network = ipaddress.ip_network(f"{adapter['ip']}/24", strict=False)
+    return network
 
 
-COLUMN_LABELS = {
-    "ip": "IP Address",
-    "mac": "MAC Address",
-    "hostname": "Hostname",
-    "vendor": "Manufacturer",
-    "web": "Web Server",
-    "page": "Web Page",
-}
+def adapter_label(adapter: dict) -> str:
+    """e.g. "Wi-Fi · Intel Wi-Fi 7 BE201" for the adapter picker."""
+    name = re.sub(r"^(?:Wireless LAN|Ethernet|Unknown) adapter\s+", "", adapter["name"])
+    description = re.sub(r"\((?:R|TM)\)", "", adapter.get("description") or "").strip()
+    description = re.sub(r"\s+\d+MHz$", "", description)
+    label = f"{name} · {description}" if description and description != name else name
+    return label if len(label) <= 40 else label[:39] + "…"
+
+
+# --- scan history ---
+
+def load_history() -> dict:
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            history = json.load(f)
+        return history if isinstance(history, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_history(history: dict) -> None:
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=1)
+    except OSError:
+        pass
+
+
+def last_scan(subnet):
+    """The saved result of the last finished scan of `subnet` (a CIDR
+    string), or None."""
+    if not subnet:
+        return None
+    record = load_history().get(str(subnet))
+    return record if record and "devices" in record else None
+
+
+def device_type(ip: str, device: dict, gateway: str = "") -> str:
+    """A short guess at what a device is, from what it answered on."""
+    ports = set(device.get("ports") or [])
+    if device.get("self"):
+        return "This PC"
+    if gateway and ip == gateway:
+        return "Gateway"
+    if ports & {6466, 6467}:
+        return "Android TV"
+    if ports & {8008, 8009}:
+        return "Cast device"
+    if 554 in ports:
+        return "Camera / NVR"
+    if 1883 in ports:
+        return "MQTT broker"
+    return ""
+
+
+def vendor_group(vendor: str) -> str:
+    """Manufacturer name without the legal suffixes, for the filter chips:
+    "Sonos, Inc." -> "Sonos"."""
+    name = re.sub(r"[,.]", " ", vendor or "")
+    words = [w for w in name.split() if w.lower() not in {
+        "inc", "llc", "ltd", "corp", "corporation", "co", "company", "limited", "gmbh", "ag", "sa", "plc",
+        "technologies", "technology", "electronics", "international", "communications",
+    }]
+    return " ".join(words[:2])
+
 
 SORT_KEYS = {
-    "ip": lambda ip, device: ipaddress.ip_address(ip),
-    "mac": lambda ip, device: device["mac"] or "",
-    "hostname": lambda ip, device: (device["hostname"] or "").lower(),
-    "vendor": lambda ip, device: (device["vendor"] or "").lower(),
-    "web": lambda ip, device: tuple(device["web"]),
-    # Real titles first; "(no title)"-style placeholders and unread pages after.
-    "page": lambda ip, device: (not device["title"] or device["title"].startswith("("), (device["title"] or "").lower()),
+    "ip": lambda ip, d: ipaddress.ip_address(ip),
+    "device": lambda ip, d: ((d["hostname"] or d["vendor"] or "~").lower(), ipaddress.ip_address(ip)),
+    "mac": lambda ip, d: d["mac"] or "",
+    "web": lambda ip, d: (not d["web"], (d["title"] or "").lower()),
 }
+
+
+def round_rect(canvas, x0, y0, x1, y1, r, **kwargs):
+    """A rounded rectangle on a Tk canvas (as a smoothed polygon)."""
+    r = min(r, (x1 - x0) / 2, (y1 - y0) / 2)
+    points = [
+        x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+        x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+_font_cache = {}
+
+
+def _measure_font(font_spec):
+    if font_spec not in _font_cache:
+        _font_cache[font_spec] = tkfont.Font(font=font_spec)
+    return _font_cache[font_spec]
+
+
+class DeviceTable:
+    """The device list: a canvas-drawn table (two-line rows with badges,
+    which ttk's Treeview can't do), sortable by its column headings."""
+
+    COLUMNS = (("ip", "IP address", 0.0), ("device", "Device", 0.21), ("mac", "MAC address", 0.55),
+               ("web", "Web page", 0.78))
+    ROW_HEIGHT = 44
+    HEADER_HEIGHT = 34
+
+    def __init__(self, parent, app):
+        self.app = app
+        self.rows = []
+        self.hover_row = None
+        self.palette = palette
+        p = palette
+
+        self.frame = ctk.CTkFrame(parent, fg_color="transparent")
+        self.frame.grid_columnconfigure(0, weight=1)
+        self.frame.grid_rowconfigure(1, weight=1)
+        self.header = tk.Canvas(self.frame, bg=p.surface, highlightthickness=0, bd=0)
+        self.header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.canvas = tk.Canvas(self.frame, bg=p.surface, highlightthickness=0, bd=0)
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.scrollbar = ctk.CTkScrollbar(self.frame, orientation="vertical", command=self.canvas.yview,
+                                          fg_color=p.surface, button_color=p.border, width=12)
+        self.scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 6))
+        self.canvas.configure(yscrollcommand=self.on_scroll)
+        self.footer = ctk.CTkLabel(self.frame, text="", font=font(12), text_color=p.text_faint, height=24)
+        self.footer.grid(row=2, column=0, columnspan=2, sticky="ew")
+
+        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.header.bind("<Configure>", lambda e: self.draw_header())
+        self.header.bind("<Button-1>", self.on_header_click)
+        self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<Double-1>", self.on_double_click)
+        self.canvas.bind("<Button-3>", self.on_right_click)
+        if IS_MAC:
+            self.canvas.bind("<Button-2>", self.on_right_click)
+        self.canvas.bind("<Motion>", self.on_motion)
+        self.canvas.bind("<Leave>", lambda e: self.set_hover(None))
+        for widget in (self.canvas, self.header):
+            widget.bind("<MouseWheel>", self.on_wheel)
+            widget.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
+            widget.bind("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+
+    # sizes are in logical pixels; Tk wants real ones
+    def s(self, value):
+        return value * ui.scaling(self.frame)
+
+    def tk_font(self, size, weight="normal", mono=False):
+        family = mono_font(size).cget("family") if mono else FONT_FAMILY
+        return (family, -round(self.s(size)), weight)
+
+    def column_x(self, width):
+        left, right = self.s(44), width - self.s(14)
+        return {key: left + (right - left) * frac for key, _label, frac in self.COLUMNS}
+
+    def set_rows(self, ips):
+        self.rows = ips
+        self.draw()
+
+    # --- drawing ---
+
+    def draw_header(self):
+        p = self.palette
+        c = self.header
+        c.delete("all")
+        width = c.winfo_width()
+        height = self.s(self.HEADER_HEIGHT)
+        c.configure(height=height)
+        xs = self.column_x(width)
+        self.header_hits = []
+        for key, label, _frac in self.COLUMNS:
+            item = c.create_text(xs[key], height / 2, text=ui.spaced(label), anchor="w",
+                                 fill=p.text_faint, font=self.tk_font(11, "bold"))
+            x0, y0, x1, y1 = c.bbox(item)
+            if key == self.app.sort_column:
+                # Chevron: pointing down for ascending, up for descending.
+                cx, cy, w = x1 + self.s(12), height / 2, self.s(4)
+                dy = -w / 2 if self.app.sort_reverse else w / 2
+                c.create_line(cx - w, cy - dy, cx, cy + dy, cx + w, cy - dy, fill=p.accent_text,
+                              width=max(1.5, self.s(1.8)), capstyle="round", joinstyle="round")
+                x1 = cx + w
+            self.header_hits.append((x0 - 6, x1 + 6, key))
+        c.create_line(0, height - 1, width, height - 1, fill=p.divider)
+
+    def draw(self):
+        p = self.palette
+        c = self.canvas
+        c.delete("all")
+        width = c.winfo_width()
+        if width <= 1:
+            return
+        self.draw_header()
+        xs = self.column_x(width)
+        row_h = self.s(self.ROW_HEIGHT)
+        devices = self.app.devices
+        selected = self.app.selected_ip
+        mono15, mono14 = self.tk_font(14, mono=True), self.tk_font(13, mono=True)
+        bold15, small13, badge12 = self.tk_font(14, "bold"), self.tk_font(12), self.tk_font(11, "bold")
+
+        for index, ip in enumerate(self.rows):
+            device = devices[ip]
+            top = index * row_h
+            mid = top + row_h / 2
+            if ip == selected or index == self.hover_row:
+                round_rect(c, self.s(6), top + self.s(2), width - self.s(6), top + row_h - self.s(2), self.s(8),
+                           fill=p.surface_alt if ip == selected else p.secondary_soft, outline="")
+                if ip == selected:
+                    round_rect(c, self.s(6), top + self.s(9), self.s(9), top + row_h - self.s(9), self.s(1.5),
+                               fill=p.accent, outline="")
+            elif index and self.rows[index - 1] != selected and index - 1 != self.hover_row:
+                c.create_line(self.s(14), top, width - self.s(14), top, fill=p.divider)
+
+            r = self.s(3.5)
+            c.create_oval(self.s(22) - r, mid - r, self.s(22) + r, mid + r, fill=p.success, outline="")
+            c.create_text(xs["ip"], mid, text=ip, anchor="w", fill=p.text, font=mono15)
+
+            primary = device["hostname"] or device["vendor"] or "Unknown device"
+            secondary = device["vendor"] if device["hostname"] else ("" if device["vendor"] else "manufacturer unknown")
+            name_y = mid - self.s(8) if secondary else mid
+            badges = self.app.badges_for(ip)
+            badge_room = sum(_measure_font(badge12).measure(text) + self.s(22) for text, _tone in badges)
+            room = xs["mac"] - xs["device"] - self.s(16) - badge_room
+            item = c.create_text(xs["device"], name_y, text=self.fit(primary, room, bold15),
+                                 anchor="w", fill=p.text if (device["hostname"] or device["vendor"]) else p.text_muted,
+                                 font=bold15)
+            x = c.bbox(item)[2] + self.s(12)
+            for text, tone in badges:
+                x = self.pill(c, x, name_y, text, tone, badge12) + self.s(6)
+            if secondary:
+                c.create_text(xs["device"], mid + self.s(8), text=self.fit(secondary, xs["mac"] - xs["device"] - self.s(16), small13),
+                              anchor="w", fill=p.text_muted, font=small13)
+
+            c.create_text(xs["mac"], mid, text=(device["mac"] or "").upper(), anchor="w", fill=p.text_muted, font=mono14)
+
+            if device["web"]:
+                title = device["title"]
+                label = title if title and not title.startswith("(") else f"Port {device['web'][0]}"
+                self.pill(c, xs["web"], mid, self.fit(label, self.s(130), badge12) + " ↗", "secondary", badge12)
+            else:
+                c.create_text(xs["web"], mid, text="—", anchor="w", fill=p.text_faint, font=small13)
+
+        c.configure(scrollregion=(0, 0, width, max(len(self.rows) * row_h, 1)))
+        self.update_footer()
+
+    def fit(self, text, max_width, font_spec):
+        """Shortens text with an ellipsis to fit max_width pixels."""
+        measure = _measure_font(font_spec)
+        if measure.measure(text) <= max_width:
+            return text
+        while text and measure.measure(text + "…") > max_width:
+            text = text[:-1]
+        return text.rstrip() + "…"
+
+    def pill(self, c, x, y, text, tone, font_spec):
+        p = self.palette
+        fill, color = (p.accent_soft, p.accent_text) if tone == "accent" else (p.secondary_soft, p.secondary)
+        item = c.create_text(x + self.s(8), y, text=text, anchor="w", fill=color, font=font_spec)
+        x0, y0, x1, y1 = c.bbox(item)
+        bg = round_rect(c, x, y - self.s(10), x1 + self.s(8), y + self.s(10), self.s(6), fill=fill, outline="")
+        c.tag_lower(bg, item)
+        return x1 + self.s(8)
+
+    def update_footer(self):
+        total = len(self.rows)
+        hint = "double-click a row to open its web page · right-click to copy"
+        if total and self.canvas.winfo_height() > 1:
+            top, bottom = self.canvas.yview()
+            below = int(round((1 - bottom) * total))
+            if below > 0:
+                hint = f"{below} more · {hint}"
+        self.footer.configure(text=hint if total else "")
+
+    # --- events ---
+
+    def on_scroll(self, first, last):
+        self.scrollbar.set(first, last)
+        self.update_footer()
+
+    def on_wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / (1 if IS_MAC else 40)), "units")
+
+    def row_at(self, y):
+        index = int(self.canvas.canvasy(y) // self.s(self.ROW_HEIGHT))
+        return index if 0 <= index < len(self.rows) else None
+
+    def on_motion(self, event):
+        self.set_hover(self.row_at(event.y))
+
+    def set_hover(self, index):
+        if index != self.hover_row:
+            self.hover_row = index
+            self.canvas.configure(cursor="hand2" if index is not None else "")
+            self.draw()
+
+    def on_click(self, event):
+        index = self.row_at(event.y)
+        if index is not None:
+            self.app.select(self.rows[index])
+
+    def on_double_click(self, event):
+        index = self.row_at(event.y)
+        if index is not None:
+            self.app.open_web_page(self.rows[index])
+
+    def on_right_click(self, event):
+        index = self.row_at(event.y)
+        if index is not None:
+            self.app.select(self.rows[index])
+            self.app.show_row_menu(self.rows[index], event)
+
+    def on_header_click(self, event):
+        for x0, x1, key in getattr(self, "header_hits", []):
+            if x0 <= event.x <= x1:
+                self.app.sort_by(key)
+                return
 
 
 class NetworkScannerApp:
     def __init__(self, root: ctk.CTk):
         self.root = root
         root.title("Network Scanner")
-        root.geometry("1000x600")
-        root.minsize(820, 420)
+        root.geometry("1280x820")
+        root.minsize(1000, 640)
         root.configure(fg_color=palette.bg)
+        p = palette
 
         self.adapters = []
         self.adapter_labels = []
-        self.sort_column = None
-        self.sort_reverse = False
         self.devices = {}
-        self.tree_items = {}
+        self.previous = None  # last saved scan of the subnet being scanned
+        self.gateway = ""
+        self.sort_column = "ip"
+        self.sort_reverse = False
+        self.chip = "all"
+        self.selected_ip = None
+        self.scanning = False
+        self.scan_started = 0.0
+        self.scan_network = None
+        self.progress = 0.0
+        self.result_note = None
         self.gui_queue = queue.Queue()
-
-        header = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=0)
-        header.pack(fill="x")
-        ctk.CTkLabel(
-            header, text="Network Scanner", font=font(20, "bold"), text_color=palette.text
-        ).pack(anchor="w", padx=20, pady=(16, 0))
-        ctk.CTkLabel(
-            header,
-            text="Find devices on your network, with hostname, manufacturer, and web page detection.",
-            font=font(12),
-            text_color=palette.text_muted,
-        ).pack(anchor="w", padx=20, pady=(2, 16))
-
-        controls = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=10)
-        controls.pack(fill="x", padx=16, pady=12)
-        controls.grid_columnconfigure(1, weight=1)
-
-        def field_label(text, row):
-            ctk.CTkLabel(controls, text=text, font=font(11), text_color=palette.text_muted).grid(
-                row=row, column=0, sticky="w", padx=(16, 10), pady=8
-            )
-
-        field_label("Network Adapter", 0)
-        self.adapter_combo = ctk.CTkComboBox(
-            controls,
-            values=[],
-            font=font(12),
-            dropdown_font=font(12),
-            fg_color=palette.surface_alt,
-            border_color=palette.border,
-            button_color=palette.surface_alt,
-            button_hover_color=palette.border,
-            dropdown_fg_color=palette.surface_alt,
-            command=self.on_adapter_selected,
-        )
-        self.adapter_combo.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=8)
-        ctk.CTkButton(
-            controls,
-            text="Refresh",
-            width=90,
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            command=self.refresh_adapters,
-        ).grid(row=0, column=2, sticky="e", padx=(0, 16), pady=8)
-
-        field_label("Subnet (CIDR)", 1)
-        self.subnet_entry = ctk.CTkEntry(
-            controls,
-            font=font(12),
-            fg_color=palette.surface_alt,
-            border_color=palette.border,
-            placeholder_text=f"Any CIDR size, e.g. 10.0.0.0/16 - up to {MAX_HOSTS} hosts",
-        )
-        self.subnet_entry.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=8)
-        self.scan_button = ctk.CTkButton(
-            controls,
-            text="Scan",
-            width=90,
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            command=self.start_scan,
-        )
-        self.scan_button.grid(row=1, column=2, sticky="e", padx=(0, 16), pady=8)
-
-        field_label("Search", 2)
+        self.refresh_pending = False
         self.search_var = ctk.StringVar()
-        self.search_var.trace_add("write", lambda *args: self.apply_filter())
-        self.search_entry = ctk.CTkEntry(
-            controls,
-            textvariable=self.search_var,
-            font=font(12),
-            fg_color=palette.surface_alt,
-            border_color=palette.border,
-            placeholder_text="Filter by IP, MAC, hostname, or manufacturer...",
+        self.search_var.trace_add("write", lambda *args: self.on_search_changed())
+
+        page = ctk.CTkFrame(root, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=32, pady=(24, 16))
+
+        header, actions = ui.page_header(page, "search", "Network Scanner",
+                                         "Every device on the subnet, with hostname, manufacturer and web page.")
+        header.pack(fill="x")
+        self.export_button = ui.outline_button(actions, "Export CSV", self.export_csv, icon_name="download",
+                                               height=37, width=134)
+        self.export_button.pack()
+
+        # Adapter / subnet / progress / scan
+        controls = ui.card(page)
+        controls.pack(fill="x", pady=(20, 0))
+        controls.grid_columnconfigure(2, weight=1)
+        ui.field_label(controls, "Adapter").grid(row=0, column=0, sticky="w", padx=(18, 0), pady=(11, 2))
+        self.adapter_menu = ctk.CTkOptionMenu(
+            controls, values=[""], command=self.on_adapter_selected, width=230, height=26, corner_radius=6,
+            font=font(14), dropdown_font=font(13), fg_color=p.surface_alt, button_color=p.surface_alt,
+            button_hover_color=p.border, text_color=p.text, dropdown_fg_color=p.surface_alt,
+            dropdown_hover_color=p.border, dropdown_text_color=p.text, anchor="w",
         )
-        self.search_entry.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(0, 16), pady=8)
+        self.adapter_menu.grid(row=1, column=0, sticky="w", padx=(18, 0), pady=(0, 11))
+        ui.field_label(controls, "Subnet").grid(row=0, column=1, sticky="w", padx=(17, 0), pady=(11, 2))
+        self.subnet_entry = ui.entry(controls, mono=True, width=176, height=26, corner_radius=6,
+                                     placeholder_text="e.g. 10.0.0.0/22")
+        self.subnet_entry.grid(row=1, column=1, sticky="w", padx=(17, 0), pady=(0, 11))
+        self.subnet_entry.bind("<Return>", lambda e: self.start_scan())
 
-        self.web_only_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            controls,
-            text="Only show devices with a web page",
-            variable=self.web_only_var,
-            font=font(11),
-            text_color=palette.text_muted,
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            border_color=palette.border,
-            command=self.apply_filter,
-        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(0, 16), pady=(0, 12))
-
-        status_row = ctk.CTkFrame(root, fg_color="transparent")
-        status_row.pack(fill="x", padx=20, pady=(0, 8))
-        self.status_var = ctk.StringVar(value="Idle")
-        ctk.CTkLabel(
-            status_row, textvariable=self.status_var, font=font(11), text_color=palette.text_muted
-        ).pack(anchor="w")
-        self.progress_bar = ctk.CTkProgressBar(status_row, progress_color=palette.accent)
+        progress = ctk.CTkFrame(controls, fg_color="transparent")
+        progress.grid(row=0, column=2, rowspan=2, sticky="new", padx=(18, 22), pady=(11, 0))
+        self.status_var = ctk.StringVar(value="Ready to scan")
+        ctk.CTkLabel(progress, textvariable=self.status_var, font=font(13), text_color=p.text_muted,
+                     height=17, anchor="w").pack(fill="x")
+        self.progress_bar = ctk.CTkProgressBar(progress, height=6, progress_color=p.success, fg_color=p.surface_alt)
         self.progress_bar.set(0)
-        self.progress_bar.pack(fill="x", pady=(6, 0))
+        self.progress_bar.pack(fill="x", pady=(9, 0))
 
-        table_frame = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=10)
-        table_frame.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self.scan_button = ui.primary_button(controls, "Scan", self.start_scan, icon_name="refresh",
+                                             height=36, width=116, font=font(15, "bold"))
+        self.scan_button.grid(row=0, column=3, rowspan=2, padx=(0, 16))
 
-        tree_style = configure_treeview_style()
-        self.tree = ttk.Treeview(
-            table_frame,
-            columns=tuple(COLUMN_LABELS),
-            show="headings",
-            style=tree_style,
-        )
-        for col in COLUMN_LABELS:
-            self.tree.heading(col, text=COLUMN_LABELS[col], command=lambda c=col: self.sort_by(c))
-        self.tree.column("ip", width=130)
-        self.tree.column("mac", width=140)
-        self.tree.column("hostname", width=170)
-        self.tree.column("vendor", width=160)
-        self.tree.column("web", width=90)
-        self.tree.column("page", width=200)
+        # Stat cards
+        stats = ctk.CTkFrame(page, fg_color="transparent")
+        stats.pack(fill="x", pady=(15, 0))
+        self.stat_labels = {}
+        for col, (key, label, color) in enumerate((
+            ("online", "devices online", p.text), ("web", "with a web page", p.secondary),
+            ("new", "new since last scan", p.accent_text), ("gone", "gone since last scan", p.danger),
+        )):
+            stats.grid_columnconfigure(col, weight=1, uniform="stat")
+            stat = ui.card(stats, height=58, corner_radius=12)
+            stat.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0 if col == 3 else 8))
+            stat.pack_propagate(False)
+            number = ctk.CTkLabel(stat, text="0", font=font(31, "bold"), text_color=color, height=38)
+            number.pack(side="left", padx=(18, 10))
+            ctk.CTkLabel(stat, text=label, font=font(14), text_color=p.text_muted, height=20).pack(side="left", pady=(5, 0))
+            self.stat_labels[key] = number
 
-        scrollbar = ttk.Scrollbar(
-            table_frame, orient="vertical", command=self.tree.yview, style="Pandora.Vertical.TScrollbar"
-        )
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=12)
-        scrollbar.pack(side="right", fill="y", padx=(0, 12), pady=12)
+        # Filter + chips
+        filters = ctk.CTkFrame(page, fg_color="transparent")
+        filters.pack(fill="x", pady=(15, 0))
+        search = ctk.CTkFrame(filters, fg_color=p.surface, corner_radius=10, border_width=1,
+                              border_color=p.border, height=35, width=300)
+        search.pack(side="left")
+        search.pack_propagate(False)
+        ui.icon_label(search, "search", p.text_muted, 16, p.surface).pack(side="left", padx=(13, 8))
+        self.filter_entry = ctk.CTkEntry(search, font=font(14), border_width=0, fg_color=p.surface,
+                                         text_color=p.text, height=28, placeholder_text="Filter this list...",
+                                         placeholder_text_color=p.text_faint)
+        self.filter_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.filter_entry.bind("<KeyRelease>", lambda e: self.search_var.set(self.filter_entry.get()))
+        self.chip_row = ctk.CTkFrame(filters, fg_color="transparent")
+        self.chip_row.pack(side="left", padx=(14, 0))
+        self.chip_signature = None
 
-        self.tree.bind("<Double-1>", self.on_row_double_click)
-        self.tree.bind("<Button-3>", self.on_row_right_click)
+        # Table + detail panel
+        body = ctk.CTkFrame(page, fg_color="transparent")
+        body.pack(fill="both", expand=True, pady=(14, 0))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        table_card = ui.card(body, corner_radius=12)
+        table_card.grid(row=0, column=0, sticky="nsew")
+        self.table = DeviceTable(table_card, self)
+        self.table.frame.pack(fill="both", expand=True, padx=2, pady=(4, 2))
+        self.detail = ui.card(body, width=300, corner_radius=12)
+        self.detail.grid(row=0, column=1, sticky="nsew", padx=(16, 0))
+        self.detail.pack_propagate(False)
+        self.detail.grid_propagate(False)
 
-        self.root.after(100, self.poll_queue)
         self.refresh_adapters()
+        self.refresh_view()
+        self.root.after(100, self.poll_queue)
+
+    # --- adapters ---
 
     def refresh_adapters(self):
         all_adapters = get_adapters()
         self.adapters = [a for a in all_adapters if not unscannable_reason(a)]
-        hidden = [f"{a['name']} ({unscannable_reason(a)})" for a in all_adapters if unscannable_reason(a)]
-
-        self.adapter_labels = [f"{a['name']}  ({a['ip']})" for a in self.adapters]
-        self.adapter_combo.configure(values=self.adapter_labels)
-        self.status_var.set("Hid adapters with nothing to scan: " + ", ".join(hidden) if hidden else "Idle")
+        self.adapter_labels = [adapter_label(a) for a in self.adapters]
+        self.adapter_menu.configure(values=self.adapter_labels or ["No network found"])
         if self.adapter_labels:
             index = default_adapter_index(self.adapters)
-            self.adapter_combo.set(self.adapter_labels[index])
-            self.on_adapter_selected(self.adapter_labels[index])  # may replace the status with a subnet note
+            self.adapter_menu.set(self.adapter_labels[index])
+            self.on_adapter_selected(self.adapter_labels[index])
         else:
-            self.adapter_combo.set("")
-            self.status_var.set("No adapters with a network to scan - type a subnet below instead.")
+            self.adapter_menu.set("No network found")
+            self.status_var.set("No adapters with a network to scan - type a subnet instead.")
 
     def on_adapter_selected(self, label: str):
         if label not in self.adapter_labels:
             return
         adapter = self.adapters[self.adapter_labels.index(label)]
-        network = ipaddress.ip_network(f"{adapter['ip']}/{adapter['mask']}", strict=False)
-        if network.num_addresses - 2 > MAX_HOSTS:
-            # Too big to scan whole - start with the /24 this PC is in.
-            full = network
-            network = ipaddress.ip_network(f"{adapter['ip']}/24", strict=False)
-            self.status_var.set(
-                f"{full} is too large to scan at once ({full.num_addresses - 2} addresses) - "
-                f"filled in {network}, the part this PC is on. Edit it to scan elsewhere."
-            )
+        self.gateway = adapter.get("gateway") or ""
+        network = subnet_for_adapter(adapter)
         self.subnet_entry.delete(0, tk.END)
         self.subnet_entry.insert(0, str(network))
+        if not self.scanning:
+            self.load_previous(network)
 
-    def passes_filter(self, ip: str) -> bool:
+    def load_previous(self, network):
+        """Shows the last saved scan of this subnet until a new one runs."""
+        record = last_scan(str(network))
+        self.previous = record
+        self.devices = {}
+        self.selected_ip = None
+        if record:
+            for ip, device in record["devices"].items():
+                self.devices[ip] = {
+                    "mac": device.get("mac", ""), "hostname": device.get("hostname", ""),
+                    "vendor": device.get("vendor", ""), "web": device.get("web", []),
+                    "ports": device.get("ports", []), "title": device.get("title"),
+                    "self": device.get("self", False),
+                }
+            self.result_note = (f"Last scan {ui.ago(record['time'])} · {record.get('hosts', 0)} hosts checked "
+                                f"in {record.get('elapsed', 0):.1f} s")
+            self.status_var.set(self.result_note)
+            self.progress_bar.configure(progress_color=palette.success)
+            self.progress_bar.set(1)
+            self.scan_button.configure(text="Rescan")
+        else:
+            self.status_var.set("Ready to scan")
+            self.progress_bar.set(0)
+            self.scan_button.configure(text="Scan")
+        self.refresh_view()
+
+    # --- data shown ---
+
+    def first_seen(self, mac):
+        record = self.previous or {}
+        return (record.get("first_seen") or {}).get(mac)
+
+    def is_new(self, ip):
+        record = self.previous
+        if self.scanning:
+            # Mid-scan: new means "not in the last saved scan".
+            return bool(record) and self.devices[ip]["mac"] not in {d.get("mac") for d in record["devices"].values()}
+        return bool(record) and ip in record.get("new", [])
+
+    def gone_count(self):
+        if self.scanning or not self.previous:
+            return 0
+        return len(self.previous.get("gone", []))
+
+    def badges_for(self, ip):
         device = self.devices[ip]
-        if self.web_only_var.get() and not device["web"]:
+        badges = []
+        kind = device_type(ip, device, self.gateway)
+        if kind in ("This PC", "Gateway"):
+            badges.append((kind, "secondary"))
+        if self.is_new(ip):
+            badges.append(("New", "accent"))
+        return badges
+
+    def passes_filter(self, ip):
+        device = self.devices[ip]
+        chip = self.chip
+        if chip == "web" and not device["web"]:
+            return False
+        if chip == "new" and not self.is_new(ip):
+            return False
+        if chip == "unknown" and device["vendor"]:
+            return False
+        if chip.startswith("vendor:") and vendor_group(device["vendor"]) != chip[7:]:
             return False
         term = self.search_var.get().strip().lower()
         if not term:
             return True
-        haystack = " ".join(
-            str(v) for v in (
-                ip, device["mac"], device["hostname"], device["vendor"], self.format_web(ip), self.format_page(ip)
-            )
-        ).lower()
+        haystack = " ".join(str(v) for v in (
+            ip, device["mac"], device["mac"].replace(":", ""), device["hostname"], device["vendor"],
+            device["title"] or "", device_type(ip, device, self.gateway),
+        )).lower()
         return term in haystack
 
-    def format_web(self, ip: str) -> str:
-        return ", ".join(str(p) for p in self.devices[ip]["web"])
+    def on_search_changed(self):
+        text = self.search_var.get()
+        if self.filter_entry.get() != text:
+            self.filter_entry.delete(0, tk.END)
+            if text:
+                self.filter_entry.insert(0, text)
+        self.schedule_refresh()
 
-    def format_page(self, ip: str) -> str:
-        # None = not read yet (blank); "" = read, but the page has no title.
-        title = self.devices[ip]["title"]
-        return "(no title)" if title == "" else (title or "")
+    def schedule_refresh(self):
+        if not self.refresh_pending:
+            self.refresh_pending = True
+            self.root.after(120, self.refresh_view)
 
-    def refresh_row(self, ip: str):
-        device = self.devices[ip]
-        values = (
-            ip, device["mac"], device["hostname"], device["vendor"], self.format_web(ip), self.format_page(ip)
-        )
-        item_id = self.tree_items.get(ip)
+    def refresh_view(self):
+        self.refresh_pending = False
+        devices = self.devices
+        self.stat_labels["online"].configure(text=str(len(devices)))
+        self.stat_labels["web"].configure(text=str(sum(1 for d in devices.values() if d["web"])))
+        self.stat_labels["new"].configure(text=str(sum(1 for ip in devices if self.is_new(ip))))
+        self.stat_labels["gone"].configure(text=str(self.gone_count()))
+        self.refresh_chips()
 
-        if self.passes_filter(ip):
-            if item_id:
-                self.tree.item(item_id, values=values)
-            else:
-                self.tree_items[ip] = self.tree.insert("", tk.END, values=values)
-        elif item_id:
-            self.tree.delete(item_id)
-            del self.tree_items[ip]
+        key = SORT_KEYS[self.sort_column]
+        rows = sorted((ip for ip in devices if self.passes_filter(ip)),
+                      key=lambda ip: key(ip, devices[ip]), reverse=self.sort_reverse)
+        self.table.set_rows(rows)
+        self.export_button.configure(state="normal" if devices else "disabled")
+        if self.selected_ip and self.selected_ip not in devices:
+            self.selected_ip = None
+        self.refresh_detail()
 
-    def apply_filter(self):
-        for ip in self.devices:
-            self.refresh_row(ip)
-        self._apply_sort_order()
+    def refresh_chips(self):
+        devices = self.devices
+        groups = {}
+        for device in devices.values():
+            group = vendor_group(device["vendor"])
+            if group:
+                groups[group] = groups.get(group, 0) + 1
+        top_groups = sorted((g for g, n in groups.items() if n >= 2), key=lambda g: (-groups[g], g))[:3]
+        chips = [("all", f"All {len(devices)}"),
+                 ("web", f"Web pages {sum(1 for d in devices.values() if d['web'])}"),
+                 ("new", f"New {sum(1 for ip in devices if self.is_new(ip))}")]
+        chips += [(f"vendor:{g}", f"{g} {groups[g]}") for g in top_groups]
+        unknown = sum(1 for d in devices.values() if not d["vendor"])
+        if unknown and devices:
+            chips.append(("unknown", f"Unknown {unknown}"))
+        if self.chip not in [key for key, _ in chips]:
+            self.chip = "all"
 
-    def sort_by(self, column: str):
+        signature = (tuple(chips), self.chip)
+        if signature == self.chip_signature:
+            return
+        self.chip_signature = signature
+        p = palette
+        for child in self.chip_row.winfo_children():
+            child.destroy()
+        for key, label in chips:
+            selected = key == self.chip
+            ctk.CTkButton(
+                self.chip_row, text=label, height=24, width=0, corner_radius=12, font=font(13, "bold"),
+                fg_color=p.accent if selected else p.surface_alt,
+                hover_color=p.accent_hover if selected else p.border,
+                text_color=p.on_accent if selected else p.text,
+                command=lambda k=key: self.set_chip(k),
+            ).pack(side="left", padx=(0, 8))
+
+    def set_chip(self, key):
+        self.chip = key
+        self.refresh_view()
+
+    def sort_by(self, column):
         if self.sort_column == column:
             self.sort_reverse = not self.sort_reverse
         else:
-            self.sort_column = column
-            self.sort_reverse = False
-        self._apply_sort_order()
-        self._update_heading_labels()
+            self.sort_column, self.sort_reverse = column, False
+        self.refresh_view()
 
-    def _apply_sort_order(self):
-        if not self.sort_column:
+    # --- detail panel ---
+
+    def select(self, ip):
+        self.selected_ip = ip
+        self.table.draw()
+        self.refresh_detail()
+
+    def refresh_detail(self):
+        p = palette
+        signature = (self.selected_ip, repr(self.devices.get(self.selected_ip)), self.is_new(self.selected_ip)
+                     if self.selected_ip in self.devices else None)
+        if getattr(self, "_detail_signature", None) == signature:
             return
-        key_fn = SORT_KEYS[self.sort_column]
-        ips = sorted(self.tree_items, key=lambda ip: key_fn(ip, self.devices[ip]), reverse=self.sort_reverse)
-        for index, ip in enumerate(ips):
-            self.tree.move(self.tree_items[ip], "", index)
+        self._detail_signature = signature
+        for child in self.detail.winfo_children():
+            child.destroy()
 
-    def _update_heading_labels(self):
-        for col, label in COLUMN_LABELS.items():
-            suffix = ""
-            if col == self.sort_column:
-                suffix = "  ▼" if self.sort_reverse else "  ▲"
-            self.tree.heading(col, text=label + suffix)
+        ip = self.selected_ip
+        if ip is None or ip not in self.devices:
+            empty = ctk.CTkFrame(self.detail, fg_color="transparent")
+            empty.place(relx=0.5, rely=0.42, anchor="center")
+            ui.IconChip(empty, "monitor", size=52, icon_size=28, tone="secondary", radius=12).pack()
+            ctk.CTkLabel(empty, text="Select a device", font=font(16, "bold"), text_color=p.text,
+                         height=22).pack(pady=(12, 2))
+            ctk.CTkLabel(empty, text="Its details and next steps show up here.", font=font(13),
+                         text_color=p.text_muted, height=18).pack()
+            return
 
-    def ip_for_row(self, item_id: str) -> str:
-        return self.tree.item(item_id, "values")[0]
+        device = self.devices[ip]
+        inner = ctk.CTkFrame(self.detail, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=20, pady=(20, 18))
+
+        top = ctk.CTkFrame(inner, fg_color="transparent")
+        top.pack(fill="x")
+        ui.IconChip(top, "monitor", size=52, icon_size=28, tone="secondary", radius=12).pack(side="left")
+        names = ctk.CTkFrame(top, fg_color="transparent")
+        names.pack(side="left", padx=(14, 0), fill="x", expand=True)
+        title = device["hostname"] or device["vendor"] or ip
+        scale = ui.scaling(self.detail)
+        ctk.CTkLabel(names, text=self.table.fit(title, scale * 180, (FONT_FAMILY, -round(19 * scale), "bold")),
+                     font=font(19, "bold"), text_color=p.text, height=25, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(names, text=self.table.fit(device["vendor"] or "Manufacturer unknown", scale * 180, (FONT_FAMILY, -round(14 * scale))),
+                     font=font(14), text_color=p.text_muted, height=19, anchor="w").pack(anchor="w")
+
+        kind = device_type(ip, device, self.gateway)
+        tags = []
+        if self.is_new(ip):
+            tags.append((ui.spaced("New since last scan"), "accent"))
+        if kind:
+            tags.append((kind, "secondary"))
+        if tags:
+            # Flow the badges, starting a new line when the next won't fit.
+            badge_font = _measure_font((FONT_FAMILY, -round(11 * scale), "bold"))
+            room, used, tag_row = scale * 210, None, None
+            for text, tone in tags:
+                width = badge_font.measure(f"\u2002{text}\u2002") + scale * 10
+                if used is None or used + width > room:
+                    tag_row = ctk.CTkFrame(inner, fg_color="transparent")
+                    tag_row.pack(fill="x", pady=(14 if used is None else 6, 0))
+                    used = 0
+                ui.badge(tag_row, text, tone, size=11).pack(side="left", padx=(0, 10))
+                used += width
+
+        facts = ctk.CTkFrame(inner, fg_color="transparent")
+        facts.pack(fill="x", pady=(10, 0))
+        seen = self.first_seen(device["mac"])
+        rows = [("IP address", ip, True), ("MAC address", (device["mac"] or "—").upper(), bool(device["mac"])),
+                ("First seen", self.format_seen(seen) if seen else ("This scan" if self.scanning else "—"), False),
+                ("Open ports", ", ".join(str(port) for port in device["ports"]) or "none found", bool(device["ports"]))]
+        for index, (label, value, copyable) in enumerate(rows):
+            if index:
+                ctk.CTkFrame(facts, fg_color=p.divider, height=1, corner_radius=0).pack(fill="x")
+            row = ctk.CTkFrame(facts, fg_color="transparent", height=36)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            ctk.CTkLabel(row, text=label, font=font(13), text_color=p.text_muted, height=18).pack(side="left")
+            if copyable:
+                copy = ui.icon_label(row, "copy", p.text_muted, 14, p.surface)
+                copy.pack(side="right", padx=(8, 0))
+                copy.configure(cursor="hand2")
+                copy.bind("<Button-1>", lambda e, v=value, l=label: self.copy_to_clipboard(v, l))
+            else:
+                ctk.CTkFrame(row, fg_color="transparent", width=22, height=1).pack(side="right")
+            ctk.CTkLabel(row, text=value, font=mono_font(13) if label != "First seen" else font(13),
+                         text_color=p.text, height=18).pack(side="right")
+
+        ctk.CTkLabel(inner, text=ui.spaced("Next steps"), font=font(11, "bold"), text_color=p.text_faint,
+                     height=15, anchor="w").pack(anchor="w", pady=(16, 8))
+        if kind == "Android TV":
+            primary = ("Get Android TV public key", "key",
+                       lambda: ui.open_tool("androidtv_pubkey", host=ip))
+        elif device["web"]:
+            primary = ("Open web page", "external", lambda: self.open_web_page(ip))
+        else:
+            primary = ("Watch IP", "eye", lambda: ui.open_tool("ip_monitor", ip=ip))
+        ui.primary_button(inner, primary[0], primary[2], icon_name=primary[1], height=37,
+                          font=font(14, "bold")).pack(fill="x")
+        actions = ctk.CTkFrame(inner, fg_color="transparent")
+        actions.pack(fill="x", pady=(9, 0))
+        actions.grid_columnconfigure((0, 1), weight=1, uniform="action")
+        if primary[1] == "eye":
+            second = ("Copy IP", "copy", lambda: self.copy_to_clipboard(ip, "IP address"))
+        else:
+            second = ("Watch IP", "eye", lambda: ui.open_tool("ip_monitor", ip=ip))
+        ui.secondary_button(actions, second[0], second[2], icon_name=second[1], height=37,
+                            font=font(14, "bold")).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        ui.secondary_button(actions, "Copy all", lambda: self.copy_all(ip), icon_name="copy", height=37,
+                            font=font(14, "bold")).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+    @staticmethod
+    def format_seen(timestamp):
+        moment = time.localtime(timestamp)
+        clock = time.strftime("%I:%M %p", moment).lstrip("0")
+        today = time.localtime()
+        if moment[:3] == today[:3]:
+            return f"Today, {clock}"
+        if time.localtime(time.time() - 86400)[:3] == moment[:3]:
+            return f"Yesterday, {clock}"
+        return time.strftime("%b %d, ", moment).replace(" 0", " ") + clock
+
+    def copy_all(self, ip):
+        device = self.devices[ip]
+        lines = [
+            f"Name: {device['hostname'] or '—'}",
+            f"Manufacturer: {device['vendor'] or '—'}",
+            f"IP address: {ip}",
+            f"MAC address: {(device['mac'] or '—').upper()}",
+            f"Open ports: {', '.join(str(p) for p in device['ports']) or 'none found'}",
+        ]
+        url = build_web_url(ip, device["web"])
+        if url:
+            lines.append(f"Web page: {url}" + (f" ({device['title']})" if device["title"] and not device["title"].startswith("(") else ""))
+        self.copy_to_clipboard("\n".join(lines), "device details")
+
+    # --- actions ---
 
     def open_web_page(self, ip: str):
         device = self.devices.get(ip)
@@ -808,47 +1293,83 @@ class NetworkScannerApp:
         if url:
             webbrowser.open(url)
         else:
-            messagebox.showinfo("No web page detected", f"No web server was found on {ip}.")
+            self.status_var.set(f"No web page found on {ip}.")
 
     def copy_to_clipboard(self, value: str, label: str):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(value)
-        self.root.update()
-        self.status_var.set(f"Copied {label} to clipboard: {value}")
+        ui.copy_to_clipboard(self.root, value)
+        self.status_var.set(f"Copied {label}")
 
-    def on_row_double_click(self, event):
-        item_id = self.tree.identify_row(event.y)
-        if item_id:
-            self.open_web_page(self.ip_for_row(item_id))
-
-    def on_row_right_click(self, event):
-        item_id = self.tree.identify_row(event.y)
-        if not item_id:
-            return
-        self.tree.selection_set(item_id)
-        ip = self.ip_for_row(item_id)
-        mac = self.devices.get(ip, {}).get("mac", "")
-
-        menu = tk.Menu(
-            self.root,
-            tearoff=0,
-            bg=palette.surface_alt,
-            fg=palette.text,
-            activebackground=palette.accent,
-            activeforeground="#ffffff",
-            bd=0,
-        )
+    def show_row_menu(self, ip, event):
+        p = palette
+        device = self.devices[ip]
+        menu = tk.Menu(self.root, tearoff=0, bg=p.surface_alt, fg=p.text, activebackground=p.accent,
+                       activeforeground=p.on_accent, bd=0, font=(FONT_FAMILY, 11))
         menu.add_command(label="Copy IP address", command=lambda: self.copy_to_clipboard(ip, "IP address"))
-        menu.add_command(
-            label="Copy MAC address",
-            command=lambda: self.copy_to_clipboard(mac, "MAC address"),
-            state="normal" if mac else "disabled",
-        )
+        menu.add_command(label="Copy MAC address", state="normal" if device["mac"] else "disabled",
+                         command=lambda: self.copy_to_clipboard(device["mac"].upper(), "MAC address"))
+        menu.add_command(label="Copy all details", command=lambda: self.copy_all(ip))
         menu.add_separator()
-        menu.add_command(label="Open web page", command=lambda: self.open_web_page(ip))
+        menu.add_command(label="Open web page", state="normal" if device["web"] else "disabled",
+                         command=lambda: self.open_web_page(ip))
+        menu.add_command(label="Watch this IP", command=lambda: ui.open_tool("ip_monitor", ip=ip))
         menu.tk_popup(event.x_root, event.y_root)
 
+    def export_csv(self):
+        if not self.devices:
+            return
+        subnet = str(self.scan_network or self.subnet_entry.get().strip()).replace("/", "_")
+        path = filedialog.asksaveasfilename(
+            parent=self.root.winfo_toplevel(), title="Export devices", defaultextension=".csv",
+            initialfile=f"devices_{subnet}.csv", filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        key = SORT_KEYS["ip"]
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["IP address", "Hostname", "Manufacturer", "MAC address", "Type", "Web page",
+                                 "Page title", "Open ports", "New since last scan", "First seen"])
+                for ip in sorted(self.devices, key=lambda ip: key(ip, self.devices[ip])):
+                    d = self.devices[ip]
+                    seen = self.first_seen(d["mac"])
+                    writer.writerow([
+                        ip, d["hostname"], d["vendor"], d["mac"].upper(), device_type(ip, d, self.gateway),
+                        build_web_url(ip, d["web"]) or "", d["title"] or "",
+                        " ".join(str(p) for p in d["ports"]), "yes" if self.is_new(ip) else "",
+                        time.strftime("%Y-%m-%d %H:%M", time.localtime(seen)) if seen else "",
+                    ])
+        except OSError as exc:
+            messagebox.showerror("Export failed", str(exc))
+            return
+        self.status_var.set(f"Exported {len(self.devices)} devices to {os.path.basename(path)}")
+
+    # --- launcher hooks ---
+
+    def prefill(self, adapter_ip=None, scan=None, search=None, **_ignored):
+        if adapter_ip and not self.scanning:
+            for adapter, label in zip(self.adapters, self.adapter_labels):
+                if adapter["ip"] == adapter_ip:
+                    self.adapter_menu.set(label)
+                    self.on_adapter_selected(label)
+                    break
+        if search is not None:
+            self.search_var.set(search)
+        if scan and not self.scanning:
+            self.start_scan()
+
+    def status_summary(self):
+        if self.scanning:
+            return ("active", f"Scanning {self.scan_network} · {int(self.progress * 100)}%")
+        if self.devices:
+            return ("done", f"Last: {len(self.devices)} devices")
+        return ("idle", "Idle")
+
+    # --- scanning ---
+
     def start_scan(self):
+        if self.scanning:
+            return
         cidr = self.subnet_entry.get().strip()
         try:
             network = ipaddress.ip_network(cidr, strict=False)
@@ -872,28 +1393,40 @@ class NetworkScannerApp:
             )
             return
 
-        self.scan_button.configure(state="disabled")
-        self.tree.delete(*self.tree.get_children())
-        self.tree_items = {}
+        # This PC never shows up in its own ARP table, so add it directly.
+        own = next((a for a in self.adapters if ipaddress.ip_address(a["ip"]) in network), None)
+        self.previous = last_scan(str(network))
+        self.scanning = True
+        self.scan_network = network
+        self.scan_started = time.time()
+        self.progress = 0.0
         self.devices = {}
+        self.selected_ip = None
+        self.scan_button.configure(state="disabled", text="Scanning…")
+        self.progress_bar.configure(progress_color=palette.accent)
         self.progress_bar.set(0)
         self.status_var.set(f"Scanning {network} ({len(hosts)} hosts)...")
+        ui.record_activity(f"scan:{network}", "search", f"Scanning {network}", f"{len(hosts)} hosts", running=True)
+        self.refresh_view()
 
-        threading.Thread(target=self.scan_worker, args=(hosts, network), daemon=True).start()
+        threading.Thread(target=self.scan_worker, args=(hosts, network, own), daemon=True).start()
 
-    def scan_worker(self, hosts: list, network: ipaddress.IPv4Network):
+    def scan_worker(self, hosts: list, network: ipaddress.IPv4Network, own):
         sweep_subnet(hosts, self.gui_queue)
         arp = get_arp_table()
+        if own and own.get("mac"):
+            arp[own["ip"]] = own["mac"]
 
-        found = [(ipaddress.ip_address(ip), ip, mac) for ip, mac in arp.items() if ip in set(hosts)]
+        host_set = set(hosts)
+        found = [(ipaddress.ip_address(ip), ip, mac) for ip, mac in arp.items() if ip in host_set]
         found.sort(key=lambda d: d[0])
 
         ips = [ip for _, ip, _ in found]
         ip_by_mac = {mac: ip for _, ip, mac in found}
-        self.gui_queue.put(("devices", [(ip, mac) for _, ip, mac in found]))
+        self.gui_queue.put(("devices", [(ip, mac, own is not None and ip == own["ip"]) for _, ip, mac in found]))
 
-        # Hostname, manufacturer, and web-server checks are independent I/O,
-        # so they run at the same time instead of one after another.
+        # Hostname, manufacturer, and port checks are independent I/O, so
+        # they run at the same time instead of one after another.
         workers = [
             threading.Thread(target=resolve_hostnames, args=(ips, self.gui_queue), daemon=True),
             threading.Thread(target=resolve_vendors, args=(ip_by_mac, self.gui_queue), daemon=True),
@@ -904,39 +1437,70 @@ class NetworkScannerApp:
         for worker in workers:
             worker.join()
 
-        self.gui_queue.put(("scan_complete", len(found)))
+        self.gui_queue.put(("scan_complete", (len(hosts), network)))
+
+    def finish_scan(self, host_count, network):
+        elapsed = time.time() - self.scan_started
+        now = time.time()
+        history = load_history()
+        previous = history.get(str(network)) or {}
+        before = {d.get("mac"): (ip, d) for ip, d in (previous.get("devices") or {}).items() if d.get("mac")}
+        current_macs = {d["mac"] for d in self.devices.values() if d["mac"]}
+        first_seen = dict(previous.get("first_seen") or {})
+        for mac in current_macs:
+            first_seen.setdefault(mac, now)
+        new = [ip for ip, d in self.devices.items() if previous and d["mac"] not in before]
+        gone = [{"ip": ip, "mac": mac, "hostname": d.get("hostname", ""), "vendor": d.get("vendor", "")}
+                for mac, (ip, d) in before.items() if mac not in current_macs]
+        record = {
+            "time": now, "elapsed": round(elapsed, 1), "hosts": host_count,
+            "devices": {ip: dict(d) for ip, d in self.devices.items()},
+            "new": new, "gone": gone, "first_seen": first_seen,
+        }
+        history[str(network)] = record
+        save_history(history)
+
+        self.previous = record
+        self.scanning = False
+        self.progress = 1.0
+        self.result_note = f"Scan complete · {host_count} hosts checked in {elapsed:.1f} s"
+        self.status_var.set(self.result_note)
+        self.progress_bar.configure(progress_color=palette.success)
+        self.progress_bar.set(1)
+        self.scan_button.configure(state="normal", text="Rescan")
+        detail = f"{len(self.devices)} devices" + (f" · {len(new)} new" if new else "")
+        ui.finish_activity(f"scan:{network}", detail=detail, title=f"Scanned {network}")
+        self.refresh_view()
 
     def poll_queue(self):
+        changed = False
         try:
             while True:
                 kind, payload = self.gui_queue.get_nowait()
+                changed = True
                 if kind == "progress":
                     label, completed, total = payload
                     self.status_var.set(f"{label}... {completed}/{total}")
-                    self.progress_bar.set(completed / total if total else 0)
+                    self.progress = completed / total if total else 0
+                    self.progress_bar.set(self.progress)
                 elif kind == "status":
                     self.status_var.set(payload)
                 elif kind == "devices":
-                    for ip, mac in payload:
-                        self.devices[ip] = {"mac": mac, "hostname": "", "vendor": "", "web": [], "title": None}
-                        self.refresh_row(ip)
+                    for ip, mac, is_self in payload:
+                        self.devices[ip] = {"mac": mac, "hostname": "", "vendor": "", "web": [], "ports": [],
+                                            "title": None, "self": is_self}
                 elif kind == "field":
                     ip, field, value = payload
                     if ip in self.devices:
                         self.devices[ip][field] = value
-                        self.refresh_row(ip)
                 elif kind == "scan_complete":
-                    self.status_var.set(f"Found {payload} device(s) online.")
-                    self.progress_bar.set(1)
-                    self.scan_button.configure(state="normal")
+                    self.finish_scan(*payload)
         except queue.Empty:
             pass
-        self._apply_sort_order()
+        if changed:
+            self.schedule_refresh()
         self.root.after(100, self.poll_queue)
 
 
 if __name__ == "__main__":
-    root = ctk.CTk()
-    set_window_icon(root)
-    app = NetworkScannerApp(root)
-    root.mainloop()
+    ui.run_standalone(NetworkScannerApp)

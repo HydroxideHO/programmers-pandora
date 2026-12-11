@@ -9,7 +9,8 @@ How it works:
   cache with the IP<->MAC mapping, even if the target blocks ICMP echo
   replies but still answers ARP).
 - Reads the system ARP table (`arp -a`) and looks for the target IP.
-- When found, shows the MAC in a popup and updates the status label.
+- When found, shows the MAC (and its manufacturer, if the Network Scanner
+  has already looked that one up) - plus a popup if you're on another page.
 - ARP only works for devices on your local subnet, so if the target IP
   isn't in your local /24, a warning is shown before starting.
 
@@ -28,7 +29,8 @@ import time
 import queue
 
 from tkinter import messagebox
-from pandora_theme import ctk, palette, font, set_window_icon, IS_MAC, SUBPROCESS_FLAGS
+import pandora_ui as ui
+from pandora_theme import IS_MAC, SUBPROCESS_FLAGS
 
 PING_TIMEOUT_MS = 300
 POLL_PAUSE_SECONDS = 2
@@ -98,79 +100,40 @@ def get_arp_table() -> dict:
     return mapping
 
 
-class IpMonitorApp:
-    def __init__(self, root: ctk.CTk):
-        self.root = root
-        root.title("IP Address Monitor")
-        root.geometry("420x300")
-        root.resizable(False, False)
-        root.configure(fg_color=palette.bg)
+def cached_vendor(mac: str) -> str:
+    """The manufacturer for a MAC if the Network Scanner already knows it -
+    no online lookup from here."""
+    try:
+        import network_scanner
+        oui = mac.replace(":", "")[:6].lower()
+        return network_scanner.LOCAL_OUI_VENDORS.get(oui) or network_scanner.load_vendor_cache().get(oui, "")
+    except Exception:
+        return ""
 
-        self.stop_event = threading.Event()
-        self.worker_thread = None
-        self.gui_queue = queue.Queue()
 
-        card = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=12)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
+class IpMonitorApp(ui.WatchPage):
+    icon_name = "target"
+    title = "IP Monitor"
+    subtitle = "Wait for an IP to come online, then see the MAC behind it."
+    field = "IP address"
+    placeholder = "e.g. 192.168.1.120"
+    hint = f"Pings every {POLL_PAUSE_SECONDS} s, then checks the ARP table"
+    activity_key = "watch-ip"
+    found_label = "MAC address"
 
-        ctk.CTkLabel(
-            card, text="IP Address Monitor", font=font(16, "bold"), text_color=palette.text
-        ).pack(anchor="w", padx=20, pady=(20, 0))
-        ctk.CTkLabel(
-            card,
-            text="Watches this IP until it comes online, then shows its MAC.",
-            font=font(11),
-            text_color=palette.text_muted,
-        ).pack(anchor="w", padx=20, pady=(2, 16))
+    def __init__(self, root):
+        root.title("IP Monitor")
+        root.geometry("1100x700")
+        super().__init__(root)
 
-        ctk.CTkLabel(
-            card, text="Target IP Address", font=font(11), text_color=palette.text_muted
-        ).pack(anchor="w", padx=20)
-        self.ip_entry = ctk.CTkEntry(card, font=font(13))
-        self.ip_entry.pack(fill="x", padx=20, pady=(4, 16))
-        self.ip_entry.insert(0, "192.168.1.1")
-
-        button_row = ctk.CTkFrame(card, fg_color="transparent")
-        button_row.pack(fill="x", padx=20)
-
-        self.start_button = ctk.CTkButton(
-            button_row,
-            text="Start Monitoring",
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            command=self.start,
-        )
-        self.start_button.pack(side="left", expand=True, fill="x", padx=(0, 6))
-
-        self.stop_button = ctk.CTkButton(
-            button_row,
-            text="Stop",
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            state="disabled",
-            command=self.stop,
-        )
-        self.stop_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
-
-        self.status_var = ctk.StringVar(value="Idle")
-        ctk.CTkLabel(
-            card, textvariable=self.status_var, font=font(11), text_color=palette.text_muted
-        ).pack(anchor="w", padx=20, pady=(16, 20))
-
-        self.root.after(200, self.poll_queue)
-
-    def start(self):
-        ip = self.ip_entry.get().strip()
+    def validate(self, ip):
         if not is_valid_ip(ip):
             messagebox.showerror("Invalid IP", "Enter a valid IP address, e.g. 192.168.1.1")
-            return
-
+            return None
         try:
             prefix = get_local_subnet_prefix()
         except OSError:
             prefix = None
-
         if prefix and not ip.startswith(prefix + "."):
             proceed = messagebox.askyesno(
                 "Different subnet",
@@ -180,33 +143,12 @@ class IpMonitorApp:
                 "Start anyway?",
             )
             if not proceed:
-                return
+                return None
+        return ip
 
-        self.stop_event = threading.Event()
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.ip_entry.configure(state="disabled")
-        self.status_var.set("Starting scan...")
-
-        self.worker_thread = threading.Thread(
-            target=self.scan_loop,
-            args=(ip, self.stop_event, self.gui_queue),
-            daemon=True,
-        )
-        self.worker_thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        self.status_var.set("Stopped.")
-        self.start_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.ip_entry.configure(state="normal")
-
-    def scan_loop(self, target_ip: str, stop_event: threading.Event, gui_queue: queue.Queue):
+    def scan_loop(self, target_ip: str, stop_event, gui_queue: queue.Queue):
         while not stop_event.is_set():
-            gui_queue.put(("status", f"Pinging {target_ip}..."))
             ping(target_ip)
-
             if stop_event.is_set():
                 return
 
@@ -215,40 +157,33 @@ class IpMonitorApp:
                 gui_queue.put(("found", (target_ip, arp[target_ip])))
                 return
 
-            gui_queue.put(("status", f"Waiting for {target_ip} to respond..."))
+            gui_queue.put(("check", f"Pinged {target_ip} - no answer yet"))
             for _ in range(POLL_PAUSE_SECONDS * 10):
                 if stop_event.is_set():
                     return
                 time.sleep(0.1)
 
-    def poll_queue(self):
-        try:
-            while True:
-                kind, payload = self.gui_queue.get_nowait()
-                if kind == "status":
-                    self.status_var.set(payload)
-                elif kind == "found":
-                    ip, mac = payload
-                    self.status_var.set(f"Found! {ip} -> {mac}")
-                    self.start_button.configure(state="normal")
-                    self.stop_button.configure(state="disabled")
-                    self.ip_entry.configure(state="normal")
-                    messagebox.showinfo(
-                        "Device Online",
-                        f"Target device is online!\n\nIP: {ip}\nMAC: {mac}",
-                    )
-                elif kind == "error":
-                    self.status_var.set(f"Error: {payload}")
-                    self.start_button.configure(state="normal")
-                    self.stop_button.configure(state="disabled")
-                    self.ip_entry.configure(state="normal")
-        except queue.Empty:
-            pass
-        self.root.after(200, self.poll_queue)
+    def found_rows(self, ip, mac):
+        rows = [("IP address", ip), ("MAC address", mac.upper())]
+        vendor = cached_vendor(mac)
+        if vendor:
+            rows.append(("Maker", vendor if len(vendor) <= 22 else vendor[:21] + "…"))
+        return rows
+
+    def next_steps(self, ip, mac):
+        return [
+            ("Copy MAC address", "copy", lambda: self.copy(mac.upper(), "MAC address")),
+            ("Scan its network", "search", lambda: ui.open_tool("network_scanner", search=ip, scan="1")),
+        ]
+
+    def prefill(self, ip=None, start=None, **_ignored):
+        if ip and not (self.worker_thread is not None and self.worker_thread.is_alive()):
+            self.entry.configure(state="normal")
+            self.entry.delete(0, "end")
+            self.entry.insert(0, ip)
+            if start:
+                self.start()
 
 
 if __name__ == "__main__":
-    root = ctk.CTk()
-    set_window_icon(root)
-    app = IpMonitorApp(root)
-    root.mainloop()
+    ui.run_standalone(IpMonitorApp)

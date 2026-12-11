@@ -38,6 +38,9 @@ for script in SCRIPTS:
         [os.path.join(PROJECT_DIR, script)],
         pathex=[PROJECT_DIR, os.path.join(PROJECT_DIR, "vendor")],
         datas=COMMON_DATAS,
+        # The launcher imports every tool to show it in its own window
+        # (importlib, so PyInstaller can't see those imports by itself).
+        hiddenimports=[os.path.splitext(s)[0] for s in SCRIPTS if s != script] if script == "pandora_home.py" else [],
     )
     pyz = PYZ(a.pure)
     exe = EXE(

@@ -23,9 +23,8 @@ each tool script can branch on platform without re-detecting it itself.
 
 Light/dark mode: `palette` points at whichever of light_palette/dark_palette
 matches the saved preference (theme_pref.json) at the time this module is
-imported. Only the launcher (pandora_home.py) can flip that preference live,
-via set_theme_mode() - other tool scripts just pick up whatever was saved
-the next time they're launched as their own process.
+imported. The launcher (pandora_home.py) switches it with set_theme_mode()
+and then restarts itself, since every widget bakes its colors in when built.
 """
 
 import json
@@ -132,46 +131,150 @@ def set_window_icon(window, tool: str = None):
 
 ctk.set_default_color_theme("blue")
 
+APP_VERSION = "1.2.0"  # keep in step with installer/ProgrammersPandora.iss and the macOS spec
 FONT_FAMILY = "Helvetica Neue" if IS_MAC else "Segoe UI"
+MONO_CANDIDATES = ("SF Mono", "Menlo") if IS_MAC else ("Cascadia Mono", "Consolas")
 
 
+# Deep indigo surfaces with an amber accent and a violet secondary - the
+# Pandora logo's colors. Text comes in four strengths: text (headings and
+# values), text_soft (nav items), text_muted (body copy) and text_faint
+# (labels, hints). accent_soft/secondary_soft are the tinted backgrounds
+# behind amber/violet icons and badges; on_accent is text on an amber fill.
 class light_palette:
-    bg = "#ECE9FF"
+    titlebar = "#E4DFFB"
+    sidebar = "#E9E5FC"
+    bg = "#F3F1FF"
     surface = "#FFFFFF"
-    surface_alt = "#E2DEFB"
-    border = "#CFC9F5"
-    accent = "#5B4FBF"
-    accent_hover = "#4D43A2"
-    accent_secondary = "#F4A93C"
-    accent_secondary_hover = "#CF9033"
-    text = "#221F33"
-    text_muted = "#5B5770"
+    surface_alt = "#ECE8FF"
+    border = "#D6D0F5"
+    divider = "#E6E2FA"
+    accent = "#F4A93C"
+    accent_hover = "#E39A2E"
+    accent_text = "#B8720E"
+    accent_soft = "#FDEFD9"
+    on_accent = "#2A1D07"
+    secondary = "#5B4FBF"
+    secondary_soft = "#E7E3FC"
+    text = "#1F1B33"
+    text_soft = "#37314F"
+    text_muted = "#5E5878"
+    text_faint = "#8A84A6"
+    dot_idle = "#B9B2D8"
     success = "#2F9E64"
     danger = "#D14343"
+    # Kept for tools that predate the names above.
+    accent_secondary = secondary
+    accent_secondary_hover = "#4D43A2"
 
 
 class dark_palette:
+    titlebar = "#16112C"
+    sidebar = "#1A1433"
     bg = "#211A3D"
     surface = "#2E2551"
     surface_alt = "#3B3067"
     border = "#4E4180"
+    divider = "#40366D"
     accent = "#F4A93C"
-    accent_hover = "#D6912E"
-    accent_secondary = "#8C7EF0"
-    accent_secondary_hover = "#7568D6"
+    accent_hover = "#DC942C"
+    accent_text = "#F4A93C"
+    accent_soft = "#4E3A4D"
+    on_accent = "#1E1638"
+    secondary = "#8C7EF0"
+    secondary_soft = "#3F346D"
     text = "#F2EFFF"
+    text_soft = "#D6CFF2"
     text_muted = "#B4A9DC"
+    text_faint = "#8A7FB8"
+    dot_idle = "#6E64A0"
     success = "#4FBE8B"
     danger = "#E5695F"
+    accent_secondary = secondary
+    accent_secondary_hover = "#7568D6"
 
 
 def _load_theme_mode() -> str:
     try:
         with open(THEME_PREF_FILE, "r", encoding="utf-8") as f:
-            mode = json.load(f).get("mode", "light")
+            mode = json.load(f).get("mode", "dark")
     except (OSError, ValueError):
-        mode = "light"
-    return mode if mode in ("light", "dark") else "light"
+        mode = "dark"
+    return mode if mode in ("light", "dark") else "dark"
+
+
+def _apply_widget_theme() -> None:
+    """Points customtkinter's built-in defaults at our palettes, so any
+    widget a tool creates without explicit colors (plain CTkEntry,
+    progress-bar troughs, scrollbars, dropdowns...) still matches instead of
+    falling back to the stock blue/gray theme. Every theme value is a
+    [light, dark] pair, read when each widget is created."""
+    theme = ctk.ThemeManager.theme
+    lp, dp = light_palette, dark_palette
+
+    def pair(attr):
+        return [getattr(lp, attr), getattr(dp, attr)]
+
+    updates = {
+        "CTk": {"fg_color": pair("bg")},
+        "CTkToplevel": {"fg_color": pair("bg")},
+        "CTkFrame": {
+            "corner_radius": 14, "fg_color": pair("surface"), "top_fg_color": pair("surface_alt"),
+            "border_color": pair("border"),
+        },
+        "CTkButton": {
+            "corner_radius": 10, "fg_color": pair("accent"), "hover_color": pair("accent_hover"),
+            "border_color": pair("border"), "text_color": pair("on_accent"),
+            "text_color_disabled": pair("text_faint"),
+        },
+        "CTkLabel": {"text_color": pair("text")},
+        "CTkEntry": {
+            "corner_radius": 10, "border_width": 1, "fg_color": pair("surface_alt"),
+            "border_color": pair("border"), "text_color": pair("text"),
+            "placeholder_text_color": pair("text_muted"),
+        },
+        "CTkCheckBox": {
+            "corner_radius": 6, "border_width": 2, "fg_color": pair("accent"), "border_color": pair("border"),
+            "hover_color": pair("accent_hover"), "checkmark_color": pair("on_accent"),
+            "text_color": pair("text"), "text_color_disabled": pair("text_muted"),
+        },
+        "CTkSwitch": {
+            "fg_color": pair("border"), "progress_color": pair("accent"),
+            "button_color": pair("text"), "button_hover_color": pair("text"),
+            "text_color": pair("text"), "text_color_disabled": pair("text_muted"),
+        },
+        "CTkProgressBar": {"fg_color": pair("surface_alt"), "progress_color": pair("accent")},
+        "CTkOptionMenu": {
+            "corner_radius": 10, "fg_color": pair("surface_alt"), "button_color": pair("surface_alt"),
+            "button_hover_color": pair("border"), "text_color": pair("text"),
+            "text_color_disabled": pair("text_muted"),
+        },
+        "CTkComboBox": {
+            "corner_radius": 10, "border_width": 1, "fg_color": pair("surface_alt"),
+            "border_color": pair("border"), "button_color": pair("border"),
+            "button_hover_color": pair("text_muted"), "text_color": pair("text"),
+            "text_color_disabled": pair("text_muted"),
+        },
+        "CTkScrollbar": {"button_color": pair("border"), "button_hover_color": pair("text_faint")},
+        "CTkSegmentedButton": {
+            "corner_radius": 10, "border_width": 3, "fg_color": pair("surface_alt"),
+            "selected_color": pair("surface"), "selected_hover_color": pair("surface"),
+            "unselected_color": pair("surface_alt"), "unselected_hover_color": pair("border"),
+            "text_color": pair("text"), "text_color_disabled": pair("text_muted"),
+        },
+        "CTkTextbox": {
+            "corner_radius": 10, "fg_color": pair("surface_alt"), "border_color": pair("border"),
+            "text_color": pair("text"), "scrollbar_button_color": pair("border"),
+            "scrollbar_button_hover_color": pair("text_muted"),
+        },
+        "CTkScrollableFrame": {"label_fg_color": pair("surface_alt")},
+        "DropdownMenu": {"fg_color": pair("surface_alt"), "hover_color": pair("border"), "text_color": pair("text")},
+    }
+    for widget, values in updates.items():
+        theme.setdefault(widget, {}).update(values)
+
+
+_apply_widget_theme()
 
 
 def _save_theme_mode(mode: str) -> None:
@@ -207,3 +310,37 @@ def set_theme_mode(mode: str) -> None:
 
 def font(size=13, weight="normal"):
     return ctk.CTkFont(family=FONT_FAMILY, size=size, weight=weight)
+
+
+def style_title_bar(window) -> None:
+    """On Windows 11, colors the native title bar (and its text) to match
+    the app instead of the default white/gray strip. No-op elsewhere, and on
+    Windows 10, which ignores these attributes."""
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        for attribute, color in ((35, palette.titlebar), (36, palette.text_muted)):  # DWMWA_CAPTION/TEXT_COLOR
+            rgb = color.lstrip("#")
+            colorref = ctypes.c_int(int(rgb[4:6] + rgb[2:4] + rgb[0:2], 16))  # COLORREF is 0x00BBGGRR
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(colorref), ctypes.sizeof(colorref))
+    except (AttributeError, OSError, tk.TclError):
+        pass
+
+
+_mono_family = None
+
+
+def mono_font(size=13, weight="normal"):
+    """Monospace font for IPs, MACs and other values that read best aligned."""
+    global _mono_family
+    if _mono_family is None:
+        import tkinter.font as tkfont
+        try:
+            installed = set(tkfont.families())
+        except tk.TclError:
+            installed = set()
+        _mono_family = next((f for f in MONO_CANDIDATES if f in installed), "Courier")
+    return ctk.CTkFont(family=_mono_family, size=size, weight=weight)

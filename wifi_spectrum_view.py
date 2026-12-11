@@ -47,7 +47,8 @@ import queue
 
 import tkinter as tk
 
-from pandora_theme import ctk, palette, font, FONT_FAMILY, set_window_icon, IS_WINDOWS, IS_MAC, SUBPROCESS_FLAGS
+import pandora_ui as ui
+from pandora_theme import ctk, palette, font, FONT_FAMILY, IS_WINDOWS, IS_MAC, SUBPROCESS_FLAGS
 
 POLL_SECONDS = 3.0
 SCAN_SETTLE_SECONDS = 2.5  # time to let WlanScan() finish before reading results
@@ -89,8 +90,8 @@ def channel_to_freq(channel: int):
 
 
 COLOR_CYCLE = [
-    "#5b8def", "#4caf7d", "#e5534b", "#e0b83a", "#b366ff",
-    "#33c6c6", "#ff8a3d", "#7ee787", "#ff6ec7", "#9aa5b1",
+    "#8C7EF0", "#F4A93C", "#4FBE8B", "#E5695F", "#5BC0EB",
+    "#F27BB5", "#B8E063", "#FFD166", "#6FD6C2", "#C9A7F5",
 ]
 
 
@@ -351,10 +352,10 @@ def scan_networks() -> list:
 class WifiSpectrumViewApp:
     def __init__(self, root: ctk.CTk):
         self.root = root
-        root.title("WiFi Spectrum View")
-        root.geometry("880x640")
-        root.minsize(680, 480)
+        root.title("WiFi Spectrum")
+        root.geometry("1200x760")
         root.configure(fg_color=palette.bg)
+        p = palette
 
         self.gui_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -363,91 +364,54 @@ class WifiSpectrumViewApp:
         self.band = ctk.StringVar(value="2.4")
         self.show_zigbee = ctk.BooleanVar(value=True)
 
-        header = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=0)
+        page = ctk.CTkFrame(root, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=32, pady=(24, 16))
+        header, actions = ui.page_header(
+            page, "spectrum", "WiFi Spectrum",
+            "Channel occupancy from visible networks - an occupancy view, not a true RF sweep.",
+        )
         header.pack(fill="x")
-        ctk.CTkLabel(
-            header, text="WiFi Spectrum View", font=font(20, "bold"), text_color=palette.text
-        ).pack(anchor="w", padx=20, pady=(16, 0))
-        ctk.CTkLabel(
-            header,
-            text="Approximate channel occupancy from visible WiFi networks - not a true RF spectrum sweep.",
-            font=font(12),
-            text_color=palette.text_muted,
-        ).pack(anchor="w", padx=20, pady=(2, 16))
+        self.start_button = ui.primary_button(actions, "Start", self.start, icon_name="play", height=37, width=100)
+        self.start_button.pack(side="left")
+        self.stop_button = ui.secondary_button(actions, "Stop", self.stop, icon_name="stop", height=37, width=96,
+                                               state="disabled")
+        self.stop_button.pack(side="left", padx=(10, 0))
 
-        controls = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=10)
-        controls.pack(fill="x", padx=16, pady=12)
-
-        band_row = ctk.CTkFrame(controls, fg_color="transparent")
-        band_row.pack(side="left", padx=(16, 8), pady=12)
+        controls = ui.card(page)
+        controls.pack(fill="x", pady=(20, 0))
+        controls.grid_columnconfigure(2, weight=1)
+        ui.field_label(controls, "Band (GHz)").grid(row=0, column=0, sticky="w", padx=(18, 0), pady=(11, 2))
         ctk.CTkSegmentedButton(
-            band_row,
-            values=["2.4", "5"],
-            variable=self.band,
-            command=lambda _v: self.redraw(),
-            fg_color=palette.surface_alt,
-            selected_color=palette.accent,
-            selected_hover_color=palette.accent_hover,
-            unselected_color=palette.surface_alt,
-            unselected_hover_color=palette.border,
-            text_color=palette.text,
-        ).pack()
-        ctk.CTkLabel(band_row, text="Band (GHz)", font=font(10), text_color=palette.text_muted).pack(pady=(4, 0))
-
+            controls, values=["2.4", "5"], variable=self.band, command=lambda _v: self.on_band_change(),
+            font=font(13, "bold"), height=28, width=120, corner_radius=6, dynamic_resizing=False,
+            fg_color=p.surface_alt, selected_color=p.accent, selected_hover_color=p.accent_hover,
+            unselected_color=p.surface_alt, unselected_hover_color=p.border, text_color=p.text,
+        ).grid(row=1, column=0, sticky="w", padx=(18, 0), pady=(0, 12))
         self.zigbee_check = ctk.CTkCheckBox(
-            controls,
-            text="Show Zigbee channel markers (11-26)",
-            variable=self.show_zigbee,
-            font=font(11),
-            text_color=palette.text,
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            border_color=palette.border,
-            command=self.redraw,
+            controls, text="Zigbee channel markers (11-26)", variable=self.show_zigbee, font=font(13),
+            text_color=p.text, checkbox_width=20, checkbox_height=20, corner_radius=5, command=self.redraw,
         )
-        self.zigbee_check.pack(side="left", padx=16, pady=12)
+        self.zigbee_check.grid(row=0, column=1, rowspan=2, sticky="w", padx=(24, 0))
 
-        button_row = ctk.CTkFrame(controls, fg_color="transparent")
-        button_row.pack(side="right", padx=16, pady=12)
-
-        self.start_button = ctk.CTkButton(
-            button_row,
-            text="Start",
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            command=self.start,
-        )
-        self.start_button.pack(side="left", padx=(0, 8))
-
-        self.stop_button = ctk.CTkButton(
-            button_row,
-            text="Stop",
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            state="disabled",
-            command=self.stop,
-        )
-        self.stop_button.pack(side="left")
-
-        status_row = ctk.CTkFrame(root, fg_color="transparent")
-        status_row.pack(fill="x", padx=20, pady=(0, 8))
-        self.status_var = ctk.StringVar(value="Idle")
-        ctk.CTkLabel(
-            status_row, textvariable=self.status_var, font=font(12, "bold"), text_color=palette.text
-        ).pack(anchor="w")
-
-        self.progress_bar = ctk.CTkProgressBar(
-            status_row, mode="indeterminate", progress_color=palette.accent, height=6
-        )
-        self.progress_bar.pack(fill="x", pady=(6, 0))
+        status = ctk.CTkFrame(controls, fg_color="transparent")
+        status.grid(row=0, column=2, rowspan=2, sticky="ew", padx=(24, 22))
+        self.status_var = ctk.StringVar(value="Press Start to scan")
+        ctk.CTkLabel(status, textvariable=self.status_var, font=font(13), text_color=p.text_muted, height=17,
+                     anchor="w").pack(fill="x")
+        self.progress_bar = ctk.CTkProgressBar(status, mode="determinate", height=6, progress_color=p.accent,
+                                               fg_color=p.surface_alt)
+        self.progress_bar.pack(fill="x", pady=(9, 0))
         self.progress_bar.set(0)
 
-        canvas_card = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=10)
-        canvas_card.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        body = ctk.CTkFrame(page, fg_color="transparent")
+        body.pack(fill="both", expand=True, pady=(15, 0))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(canvas_card, bg=palette.bg, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True, padx=12, pady=12)
+        canvas_card = ui.card(body, corner_radius=12)
+        canvas_card.grid(row=0, column=0, sticky="nsew")
+        self.canvas = tk.Canvas(canvas_card, bg=p.surface, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=14, pady=14)
         self.canvas.bind("<Configure>", lambda e: self.redraw())
         self.canvas.bind("<Motion>", self.on_canvas_motion)
         self.canvas.bind("<Leave>", self.on_canvas_leave)
@@ -455,11 +419,30 @@ class WifiSpectrumViewApp:
         self._plot_state = None
         self._last_mouse_xy = None
 
-        self.list_frame = ctk.CTkScrollableFrame(root, fg_color=palette.surface, corner_radius=10, height=130)
-        self.list_frame.pack(fill="x", padx=16, pady=(0, 14))
+        list_card = ui.card(body, width=300, corner_radius=12)
+        list_card.grid(row=0, column=1, sticky="nsew", padx=(16, 0))
+        list_card.pack_propagate(False)
+        self.list_title = ctk.CTkLabel(list_card, text=ui.spaced("Networks"), font=font(11, "bold"),
+                                       text_color=p.text_faint, height=15, anchor="w")
+        self.list_title.pack(anchor="w", padx=20, pady=(16, 6))
+        self.list_frame = ctk.CTkScrollableFrame(list_card, fg_color=p.surface, corner_radius=0,
+                                                 scrollbar_button_color=p.border)
+        self.list_frame.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 10))
 
         self.root.after(150, self.poll_queue)
         self._update_zigbee_check_state()
+        self.refresh_list()
+
+    def on_band_change(self):
+        self.redraw()
+        self.refresh_list()
+
+    def status_summary(self):
+        if self.worker_thread is not None and self.worker_thread.is_alive() and not self.stop_event.is_set():
+            return ("active", f"{len(self.networks)} networks visible" if self.networks else "Scanning…")
+        if self.networks:
+            return ("done", f"Last: {len(self.networks)} networks")
+        return ("idle", "Idle")
 
     def _update_zigbee_check_state(self):
         self.zigbee_check.configure(state="normal" if self.band.get() == "2.4" else "disabled")
@@ -471,6 +454,7 @@ class WifiSpectrumViewApp:
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.status_var.set("Scanning...")
+        self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
 
         self.worker_thread = threading.Thread(
@@ -486,6 +470,7 @@ class WifiSpectrumViewApp:
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate")
         self.progress_bar.set(0)
 
     def poll_loop(self, stop_event: threading.Event, gui_queue: queue.Queue):
@@ -539,30 +524,38 @@ class WifiSpectrumViewApp:
     # --- list panel ---
 
     def refresh_list(self):
+        p = palette
         for widget in self.list_frame.winfo_children():
             widget.destroy()
 
         band = self.band.get()
         entries = [n for n in self.networks if channel_to_freq(n["channel"])[1] == band]
         entries.sort(key=lambda n: n["signal"] or 0, reverse=True)
+        self.list_title.configure(text=ui.spaced(f"{band} GHz networks") + (f"\u2009\u2009·\u2009\u2009{len(entries)}" if entries else ""))
 
         if not entries:
             ctk.CTkLabel(
-                self.list_frame, text=f"No {band} GHz networks visible.", font=font(11), text_color=palette.text_muted
-            ).pack(anchor="w", pady=4)
+                self.list_frame, text="Nothing yet - press Start." if not self.networks else f"No {band} GHz networks visible.",
+                font=font(13), text_color=p.text_faint, height=20,
+            ).pack(anchor="w", padx=10, pady=6)
             return
 
-        for n in entries:
-            row = ctk.CTkFrame(self.list_frame, fg_color="transparent")
-            row.pack(fill="x", pady=2)
-            swatch = ctk.CTkFrame(row, fg_color=color_for_key(n["ssid"] + n["bssid"]), width=10, height=10, corner_radius=2)
-            swatch.pack(side="left", padx=(4, 8))
-            swatch.pack_propagate(False)
+        for index, n in enumerate(entries):
+            if index:
+                ctk.CTkFrame(self.list_frame, fg_color=p.divider, height=1, corner_radius=0).pack(fill="x", padx=10)
+            row = ctk.CTkFrame(self.list_frame, fg_color="transparent", height=44)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            swatch = ctk.CTkFrame(row, fg_color=color_for_key(n["ssid"] + n["bssid"]), width=10, height=10, corner_radius=3)
+            swatch.place(x=10, rely=0.5, anchor="w")
             dbm = signal_to_dbm(n["signal"]) if n["signal"] is not None else None
-            text = f"{n['ssid']}  ·  ch {n['channel']}  ·  {n['signal']}%" + (f" ({dbm} dBm)" if dbm is not None else "")
+            ctk.CTkLabel(row, text=n["ssid"] or "(hidden network)", font=font(13, "bold"),
+                         text_color=p.text if n["ssid"] else p.text_muted, height=17, anchor="w").place(x=30, rely=0.3, anchor="w")
+            detail = f"ch {n['channel']}" + (f"  ·  {dbm} dBm".replace("-", "−") if dbm is not None else "")
             if n["radio"]:
-                text += f"  ·  {n['radio']}"
-            ctk.CTkLabel(row, text=text, font=font(11), text_color=palette.text).pack(side="left")
+                detail += f"  ·  {n['radio']}"
+            ctk.CTkLabel(row, text=detail, font=font(12), text_color=p.text_muted, height=16,
+                         anchor="w").place(x=30, rely=0.72, anchor="w")
 
     # --- chart drawing ---
 
@@ -777,7 +770,4 @@ class WifiSpectrumViewApp:
 
 
 if __name__ == "__main__":
-    root = ctk.CTk()
-    set_window_icon(root)
-    app = WifiSpectrumViewApp(root)
-    root.mainloop()
+    ui.run_standalone(WifiSpectrumViewApp)

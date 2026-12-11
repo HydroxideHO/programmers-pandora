@@ -1,17 +1,17 @@
 # Programmer's Pandora
 
 A toolkit of desktop utilities for network troubleshooting and device setup,
-opened from one launcher. Runs on **Windows** and **macOS**. Built with Python
+all in one window. Runs on **Windows** and **macOS**. Built with Python
 and [customtkinter](https://github.com/TomSchimansky/CustomTkinter), which is
 vendored, so there's nothing extra to install.
 
 ## Tools
 
 - **Network Scanner** - scans a subnet and lists every device found, with its
-  IP, MAC, hostname, manufacturer, and any web server it runs. A **Web Page**
-  column shows each web page's title, so you know what double-clicking a row
-  will open. Sort by any column, search, filter to devices with web pages, and
-  right-click to copy an IP or MAC.
+  IP, MAC, hostname, manufacturer, open ports, and any web page it serves.
+  Shows which devices are new or gone since the last scan of that subnet,
+  filters by manufacturer, exports to CSV, and suggests a next step for the
+  selected device (e.g. fetching an Android TV's public key).
 - **IP Address Monitor** - watches an IP until it comes online, then shows its MAC.
 - **MAC Address Network Monitor** - watches your subnet until a MAC address
   comes online, then shows its IP.
@@ -23,8 +23,13 @@ vendored, so there's nothing extra to install.
   (modulus and exponent) from its TLS certificate, formatted for driver
   pairing properties.
 
-Each tool has its own icon in the taskbar (Windows) or Dock (macOS), and the
-launcher has a light and dark theme.
+The **Home** page shows your current network (SSID, IP, gateway, signal,
+channel) with a one-click scan, a card for each tool showing what it's
+doing, and a list of recent activity. Tools open as pages in the same window
+(Ctrl+1-6, Ctrl+0 for Home). The search box (Ctrl+K) finds a tool, or jumps
+straight to IP Monitor or MAC Monitor when you paste an IP or MAC address.
+Any tool can still be popped out into its own window. There's a light and
+dark theme, and the sidebar shows whether a newer release is on GitHub.
 
 ## Installing
 
@@ -63,21 +68,28 @@ Homebrew Python on macOS needs `brew install python-tk`.
 python pandora_home.py
 ```
 
-Settings (the theme choice and a cache of manufacturer lookups) are saved next
-to the scripts, or in `~/Library/Application Support/Programmer's Pandora` for
+Settings and history (the theme choice, a cache of manufacturer lookups,
+scan history and recent activity) are saved next to the scripts, or in `~/Library/Application Support/Programmer's Pandora` for
 the installed macOS app.
 
 ## Adding a tool
 
 The launcher lists every `.py` file in the project folder, using the first
-line of its docstring as the title and the next paragraph as the description.
-To add a tool:
+line of its docstring as the title and the next paragraph as the description,
+and builds the tool's page from the class whose name ends in `App`. To add a
+tool:
 
 1. Add a script to the project folder with a docstring in the same format as
-   the others, and call `set_window_icon(root)` after creating its window.
-2. Give it a launcher glyph in `TOOL_ICONS` in `pandora_home.py`, then run
-   `python installer/make_tool_icons.py` (Windows only) to generate its
-   taskbar icon in `Logo/tools/`.
+   the others. Its `...App(root)` class builds the page inside `root`, using
+   the shared pieces in `pandora_ui.py` (`page_header`, `card`, buttons,
+   icons). End the script with `ui.run_standalone(YourApp)` so it also runs
+   on its own. Optionally give the class `status_summary()` (the status
+   shown on its Home card), `prefill(**options)` (so other tools can open it
+   with values filled in), and `search_var` (filled by the top search box).
+2. Give it a name, icon, group and blurb in `TOOL_META` in `pandora_home.py`,
+   then run `python installer/make_tool_icons.py` (Windows, needs Pillow) to
+   regenerate `Logo/ui/icons.json` and its taskbar icon in `Logo/tools/`.
+   New line icons are drawn in that script too.
 3. Add it to `SCRIPTS` in both `installer/ProgrammersPandora.spec` and
    `installer/ProgrammersPandora-mac.spec` so the installers include it.
 

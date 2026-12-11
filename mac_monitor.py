@@ -9,7 +9,8 @@ How it works:
   to populate its ARP cache with IP<->MAC mappings, even if the target
   blocks ICMP echo replies).
 - Reads the system ARP table (`arp -a`) and looks for the target MAC.
-- When found, shows the IP in a popup and updates the status label.
+- When found, shows the IP it was given - plus a popup if you're on another
+  page.
 
 Uses the vendored customtkinter package in vendor/ for its UI, plus the
 rest of the Python standard library (no scapy/npcap needed). Works on
@@ -26,7 +27,8 @@ import queue
 from concurrent.futures import ThreadPoolExecutor
 
 from tkinter import messagebox
-from pandora_theme import ctk, palette, font, set_window_icon, IS_MAC, SUBPROCESS_FLAGS
+import pandora_ui as ui
+from pandora_theme import IS_MAC, SUBPROCESS_FLAGS
 
 PING_TIMEOUT_MS = 300
 MAX_WORKERS = 100
@@ -94,95 +96,28 @@ def get_arp_table() -> dict:
     return mapping
 
 
-class MacMonitorApp:
-    def __init__(self, root: ctk.CTk):
-        self.root = root
-        root.title("MAC Address Monitor")
-        root.geometry("420x300")
-        root.resizable(False, False)
-        root.configure(fg_color=palette.bg)
+class MacMonitorApp(ui.WatchPage):
+    icon_name = "tag"
+    title = "MAC Monitor"
+    subtitle = "Wait for a MAC to join your subnet, then see the IP it was given."
+    field = "MAC address"
+    placeholder = "e.g. AA:BB:CC:DD:EE:FF"
+    hint = "Pings your whole /24, then checks the ARP table"
+    activity_key = "watch-mac"
+    found_label = "IP address"
 
-        self.stop_event = threading.Event()
-        self.worker_thread = None
-        self.gui_queue = queue.Queue()
+    def __init__(self, root):
+        root.title("MAC Monitor")
+        root.geometry("1100x700")
+        super().__init__(root)
 
-        card = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=12)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
-
-        ctk.CTkLabel(
-            card, text="MAC Address Monitor", font=font(16, "bold"), text_color=palette.text
-        ).pack(anchor="w", padx=20, pady=(20, 0))
-        ctk.CTkLabel(
-            card,
-            text="Scans your subnet until this device comes online.",
-            font=font(11),
-            text_color=palette.text_muted,
-        ).pack(anchor="w", padx=20, pady=(2, 16))
-
-        ctk.CTkLabel(
-            card, text="Target MAC Address", font=font(11), text_color=palette.text_muted
-        ).pack(anchor="w", padx=20)
-        self.mac_entry = ctk.CTkEntry(card, font=font(13))
-        self.mac_entry.pack(fill="x", padx=20, pady=(4, 16))
-        self.mac_entry.insert(0, "AA:BB:CC:DD:EE:FF")
-
-        button_row = ctk.CTkFrame(card, fg_color="transparent")
-        button_row.pack(fill="x", padx=20)
-
-        self.start_button = ctk.CTkButton(
-            button_row,
-            text="Start Monitoring",
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            command=self.start,
-        )
-        self.start_button.pack(side="left", expand=True, fill="x", padx=(0, 6))
-
-        self.stop_button = ctk.CTkButton(
-            button_row,
-            text="Stop",
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            state="disabled",
-            command=self.stop,
-        )
-        self.stop_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
-
-        self.status_var = ctk.StringVar(value="Idle")
-        ctk.CTkLabel(
-            card, textvariable=self.status_var, font=font(11), text_color=palette.text_muted
-        ).pack(anchor="w", padx=20, pady=(16, 20))
-
-        self.root.after(200, self.poll_queue)
-
-    def start(self):
-        mac = self.mac_entry.get().strip()
+    def validate(self, mac):
         if not is_valid_mac(mac):
             messagebox.showerror("Invalid MAC", "Enter a valid MAC address, e.g. AA:BB:CC:DD:EE:FF")
-            return
+            return None
+        return normalize_mac(mac)
 
-        self.stop_event = threading.Event()
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.mac_entry.configure(state="disabled")
-        self.status_var.set("Starting scan...")
-
-        self.worker_thread = threading.Thread(
-            target=self.scan_loop,
-            args=(normalize_mac(mac), self.stop_event, self.gui_queue),
-            daemon=True,
-        )
-        self.worker_thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        self.status_var.set("Stopped.")
-        self.start_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.mac_entry.configure(state="normal")
-
-    def scan_loop(self, target_mac: str, stop_event: threading.Event, gui_queue: queue.Queue):
+    def scan_loop(self, target_mac: str, stop_event, gui_queue: queue.Queue):
         try:
             prefix = get_local_subnet_prefix()
         except OSError:
@@ -190,9 +125,7 @@ class MacMonitorApp:
             return
 
         while not stop_event.is_set():
-            gui_queue.put(("status", f"Scanning {prefix}.0/24 for {target_mac}..."))
             sweep_subnet(prefix)
-
             if stop_event.is_set():
                 return
 
@@ -201,39 +134,34 @@ class MacMonitorApp:
                 gui_queue.put(("found", (target_mac, arp[target_mac])))
                 return
 
+            gui_queue.put(("check", f"Swept {prefix}.0/24 - not there yet"))
             for _ in range(SWEEP_PAUSE_SECONDS * 10):
                 if stop_event.is_set():
                     return
                 time.sleep(0.1)
 
-    def poll_queue(self):
-        try:
-            while True:
-                kind, payload = self.gui_queue.get_nowait()
-                if kind == "status":
-                    self.status_var.set(payload)
-                elif kind == "found":
-                    mac, ip = payload
-                    self.status_var.set(f"Found! {mac} -> {ip}")
-                    self.start_button.configure(state="normal")
-                    self.stop_button.configure(state="disabled")
-                    self.mac_entry.configure(state="normal")
-                    messagebox.showinfo(
-                        "Device Online",
-                        f"Target device is online!\n\nMAC: {mac}\nIP: {ip}",
-                    )
-                elif kind == "error":
-                    self.status_var.set(f"Error: {payload}")
-                    self.start_button.configure(state="normal")
-                    self.stop_button.configure(state="disabled")
-                    self.mac_entry.configure(state="normal")
-        except queue.Empty:
-            pass
-        self.root.after(200, self.poll_queue)
+    def found_rows(self, mac, ip):
+        return [("MAC address", self.display_mac(mac)), ("IP address", ip)]
+
+    def next_steps(self, mac, ip):
+        return [
+            ("Copy IP address", "copy", lambda: self.copy(ip, "IP address")),
+            ("Watch this IP", "eye", lambda: ui.open_tool("ip_monitor", ip=ip)),
+        ]
+
+    @staticmethod
+    def display_mac(mac):
+        clean = mac.replace(":", "").upper()
+        return ":".join(clean[i:i + 2] for i in range(0, 12, 2)) if len(clean) == 12 else mac.upper()
+
+    def prefill(self, mac=None, start=None, **_ignored):
+        if mac and not (self.worker_thread is not None and self.worker_thread.is_alive()):
+            self.entry.configure(state="normal")
+            self.entry.delete(0, "end")
+            self.entry.insert(0, mac)
+            if start:
+                self.start()
 
 
 if __name__ == "__main__":
-    root = ctk.CTk()
-    set_window_icon(root)
-    app = MacMonitorApp(root)
-    root.mainloop()
+    ui.run_standalone(MacMonitorApp)

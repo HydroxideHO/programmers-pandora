@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 vendor_cache.json
 theme_pref.json
+scan_history.json
+recent_activity.json
 
 # Build artifacts (rebuilt via installer\build.bat)
 installer/dist/

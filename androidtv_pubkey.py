@@ -33,8 +33,10 @@ import queue
 import socket
 import ssl
 import threading
+import time
 
-from pandora_theme import ctk, palette, font, set_window_icon
+import pandora_ui as ui
+from pandora_theme import ctk, palette, font, mono_font
 
 DEFAULT_PORT = 6467
 CONNECT_TIMEOUT = 5.0
@@ -105,109 +107,106 @@ def fetch_der_certificate(host: str, port: int, timeout: float = CONNECT_TIMEOUT
 class AndroidTvPubkeyApp:
     def __init__(self, root: ctk.CTk):
         self.root = root
-        root.title("Android TV Public Key Extractor")
-        root.geometry("560x400")
-        root.resizable(False, False)
+        root.title("Android TV Key")
+        root.geometry("1100x700")
         root.configure(fg_color=palette.bg)
+        p = palette
 
         self.gui_queue = queue.Queue()
+        self.fetching = None   # (host, port) while connecting
+        self.result = None     # dict once a key has been read
 
-        card = ctk.CTkFrame(root, fg_color=palette.surface, corner_radius=12)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
+        page = ctk.CTkFrame(root, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=32, pady=(24, 16))
+        header, _actions = ui.page_header(page, "key", "Android TV Key",
+                                          "Pull a device's RSA public key from its TLS cert, ready for driver pairing.")
+        header.pack(fill="x")
 
-        ctk.CTkLabel(
-            card, text="Android TV Public Key Extractor", font=font(16, "bold"), text_color=palette.text
-        ).pack(anchor="w", padx=20, pady=(20, 0))
-        ctk.CTkLabel(
-            card,
-            text="Reads the device's RSA public key straight from its TLS certificate - no openssl, no third-party site.",
-            font=font(11),
-            text_color=palette.text_muted,
-            wraplength=480,
-            justify="left",
-        ).pack(anchor="w", padx=20, pady=(2, 16))
-
-        field_row = ctk.CTkFrame(card, fg_color="transparent")
-        field_row.pack(fill="x", padx=20)
-
-        ctk.CTkLabel(field_row, text="Device IP", font=font(11), text_color=palette.text_muted).grid(
-            row=0, column=0, sticky="w"
-        )
-        self.host_entry = ctk.CTkEntry(
-            field_row, font=font(12), fg_color=palette.surface_alt, border_color=palette.border, width=280
-        )
-        self.host_entry.grid(row=1, column=0, sticky="w", pady=(2, 0))
-        self.host_entry.insert(0, "192.168.1.244")
-
-        ctk.CTkLabel(field_row, text="Port", font=font(11), text_color=palette.text_muted).grid(
-            row=0, column=1, sticky="w", padx=(16, 0)
-        )
-        self.port_entry = ctk.CTkEntry(
-            field_row, font=font(12), fg_color=palette.surface_alt, border_color=palette.border, width=80
-        )
-        self.port_entry.grid(row=1, column=1, sticky="w", padx=(16, 0), pady=(2, 0))
+        controls = ui.card(page)
+        controls.pack(fill="x", pady=(20, 0))
+        ui.field_label(controls, "Device IP").grid(row=0, column=0, sticky="w", padx=(18, 0), pady=(11, 2))
+        self.host_entry = ui.entry(controls, mono=True, width=220, height=30, corner_radius=6,
+                                   placeholder_text="e.g. 192.168.1.57")
+        self.host_entry.grid(row=1, column=0, sticky="w", padx=(18, 0), pady=(0, 13))
+        ui.field_label(controls, "Port").grid(row=0, column=1, sticky="w", padx=(14, 0), pady=(11, 2))
+        self.port_entry = ui.entry(controls, mono=True, width=84, height=30, corner_radius=6)
+        self.port_entry.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(0, 13))
         self.port_entry.insert(0, str(DEFAULT_PORT))
+        self.fetch_button = ui.primary_button(controls, "Fetch public key", self.start_fetch, icon_name="key", width=170)
+        self.fetch_button.grid(row=0, column=2, rowspan=2, sticky="s", padx=(16, 0), pady=(11, 13))
+        for widget in (self.host_entry, self.port_entry):
+            widget.bind("<Return>", lambda e: self.start_fetch())
+        controls.grid_columnconfigure(3, weight=1)
+        self.status_var = ctk.StringVar(value="Reads the certificate on the pairing port - no openssl needed")
+        ctk.CTkLabel(controls, textvariable=self.status_var, font=font(13), text_color=p.text_muted, height=18,
+                     anchor="e", justify="right", wraplength=360).grid(row=0, column=3, rowspan=2, sticky="e", padx=(16, 22))
 
-        self.fetch_button = ctk.CTkButton(
-            field_row,
-            text="Fetch Public Key",
-            fg_color=palette.accent,
-            hover_color=palette.accent_hover,
-            command=self.start_fetch,
-        )
-        self.fetch_button.grid(row=1, column=2, sticky="w", padx=(16, 0), pady=(2, 0))
-
-        self.status_var = ctk.StringVar(value="Idle")
-        ctk.CTkLabel(
-            card, textvariable=self.status_var, font=font(11), text_color=palette.text_muted, wraplength=480,
-            justify="left",
-        ).pack(anchor="w", padx=20, pady=(14, 6))
-
-        ctk.CTkLabel(card, text="Modulus", font=font(11), text_color=palette.text_muted).pack(
-            anchor="w", padx=20, pady=(6, 0)
-        )
-        modulus_row = ctk.CTkFrame(card, fg_color="transparent")
-        modulus_row.pack(fill="x", padx=20, pady=(2, 0))
-        self.modulus_entry = ctk.CTkEntry(
-            modulus_row, font=("Consolas", 11), fg_color=palette.surface_alt, border_color=palette.border
-        )
-        self.modulus_entry.pack(side="left", fill="x", expand=True)
-        self.copy_modulus_button = ctk.CTkButton(
-            modulus_row,
-            text="Copy",
-            width=70,
-            state="disabled",
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            command=lambda: self.copy_field(self.modulus_entry, "Modulus"),
-        )
-        self.copy_modulus_button.pack(side="left", padx=(8, 0))
-
-        ctk.CTkLabel(card, text="Exponent", font=font(11), text_color=palette.text_muted).pack(
-            anchor="w", padx=20, pady=(12, 0)
-        )
-        exponent_row = ctk.CTkFrame(card, fg_color="transparent")
-        exponent_row.pack(fill="x", padx=20, pady=(2, 0))
-        self.exponent_entry = ctk.CTkEntry(
-            exponent_row, font=("Consolas", 11), fg_color=palette.surface_alt, border_color=palette.border, width=140
-        )
-        self.exponent_entry.pack(side="left")
-        self.copy_exponent_button = ctk.CTkButton(
-            exponent_row,
-            text="Copy",
-            width=70,
-            state="disabled",
-            fg_color=palette.surface_alt,
-            hover_color=palette.border,
-            text_color=palette.text,
-            command=lambda: self.copy_field(self.exponent_entry, "Exponent"),
-        )
-        self.copy_exponent_button.pack(side="left", padx=(8, 0))
+        self.result_card = ui.card(page, corner_radius=12)
+        self.result_card.pack(fill="both", expand=True, pady=(15, 0))
+        self.show_result()
 
         self.root.after(100, self.poll_queue)
 
+    # --- result panel ---
+
+    def show_result(self):
+        p = palette
+        for child in self.result_card.winfo_children():
+            child.destroy()
+        if not self.result:
+            empty = ctk.CTkFrame(self.result_card, fg_color="transparent")
+            empty.place(relx=0.5, rely=0.42, anchor="center")
+            ui.IconChip(empty, "key", size=52, icon_size=28, tone="secondary", radius=12).pack()
+            busy = self.fetching is not None
+            ctk.CTkLabel(empty, text="Reading the certificate…" if busy else "No key yet", font=font(16, "bold"),
+                         text_color=p.text, height=22).pack(pady=(12, 2))
+            ctk.CTkLabel(empty, text="Enter the TV's IP address and fetch its key.\n"
+                                    "The TV needs to be on the same network.",
+                         font=font(13), text_color=p.text_muted, height=36, justify="center").pack()
+            return
+
+        r = self.result
+        inner = ctk.CTkFrame(self.result_card, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=22, pady=(20, 20))
+        top = ctk.CTkFrame(inner, fg_color="transparent")
+        top.pack(fill="x")
+        ui.IconChip(top, "check", size=52, icon_size=28, tone="secondary", radius=12).pack(side="left")
+        names = ctk.CTkFrame(top, fg_color="transparent")
+        names.pack(side="left", padx=(14, 0))
+        ctk.CTkLabel(names, text=f"{r['bits']}-bit RSA public key", font=font(19, "bold"), text_color=p.text,
+                     height=25, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(names, text=f"from {r['host']}:{r['port']} · read {time.strftime('%I:%M %p', time.localtime(r['time'])).lstrip('0')}",
+                     font=font(14), text_color=p.text_muted, height=19, anchor="w").pack(anchor="w")
+        ui.primary_button(top, "Copy both", self.copy_both, icon_name="copy", height=37, width=130).pack(side="right")
+
+        modulus_head = ctk.CTkFrame(inner, fg_color="transparent")
+        modulus_head.pack(fill="x", pady=(20, 6))
+        ctk.CTkLabel(modulus_head, text=ui.spaced("Modulus"), font=font(11, "bold"), text_color=p.text_faint,
+                     height=15).pack(side="left")
+        ctk.CTkLabel(modulus_head, text=f"{len(r['modulus'])} hex digits", font=font(12), text_color=p.text_faint,
+                     height=15).pack(side="left", padx=(10, 0))
+        ui.secondary_button(modulus_head, "Copy", lambda: self.copy(r["modulus"], "modulus"), icon_name="copy",
+                            height=28, width=80, font=font(13, "bold")).pack(side="right")
+        box = ctk.CTkTextbox(inner, font=mono_font(13), fg_color=p.surface_alt, text_color=p.text, border_width=0,
+                             corner_radius=8, wrap="char", height=120)
+        box.pack(fill="both", expand=True)
+        box.insert("1.0", r["modulus"])
+        box.configure(state="disabled")
+
+        exponent_row = ctk.CTkFrame(inner, fg_color="transparent")
+        exponent_row.pack(fill="x", pady=(16, 0))
+        ctk.CTkLabel(exponent_row, text=ui.spaced("Exponent"), font=font(11, "bold"), text_color=p.text_faint,
+                     height=15).pack(side="left")
+        ctk.CTkLabel(exponent_row, text=str(r["exponent"]), font=mono_font(15, "bold"), text_color=p.text,
+                     height=20).pack(side="left", padx=(16, 0))
+        ui.secondary_button(exponent_row, "Copy", lambda: self.copy(str(r["exponent"]), "exponent"), icon_name="copy",
+                            height=28, width=80, font=font(13, "bold")).pack(side="right")
+
+    # --- fetching ---
+
     def start_fetch(self):
+        if self.fetching:
+            return
         host = self.host_entry.get().strip()
         port_text = self.port_entry.get().strip()
         if not host:
@@ -219,13 +218,11 @@ class AndroidTvPubkeyApp:
             self.status_var.set(f"'{port_text}' isn't a valid port number.")
             return
 
+        self.fetching = (host, port)
+        self.result = None
         self.fetch_button.configure(state="disabled")
-        self.copy_modulus_button.configure(state="disabled")
-        self.copy_exponent_button.configure(state="disabled")
-        self._set_field(self.modulus_entry, "")
-        self._set_field(self.exponent_entry, "")
         self.status_var.set(f"Connecting to {host}:{port}...")
-
+        self.show_result()
         threading.Thread(target=self.fetch_worker, args=(host, port), daemon=True).start()
 
     def fetch_worker(self, host: str, port: int):
@@ -242,35 +239,50 @@ class AndroidTvPubkeyApp:
                 kind, payload = self.gui_queue.get_nowait()
                 if kind == "ok":
                     modulus_hex, exponent_int, host, port = payload
-                    self._set_field(self.modulus_entry, modulus_hex)
-                    self._set_field(self.exponent_entry, str(exponent_int))
-                    self.copy_modulus_button.configure(state="normal")
-                    self.copy_exponent_button.configure(state="normal")
-                    self.status_var.set(f"Fetched RSA public key from {host}:{port}.")
+                    bits = int(modulus_hex, 16).bit_length()
+                    self.result = {"modulus": modulus_hex, "exponent": exponent_int, "host": host, "port": port,
+                                   "bits": bits, "time": time.time()}
+                    self.status_var.set(f"Read the public key from {host}:{port}.")
+                    ui.record_activity(f"pubkey:{host}", "key", f"Read public key from {host}", f"{bits}-bit RSA key")
                 elif kind == "error":
-                    self.status_var.set(f"Error: {payload}")
+                    self.status_var.set(f"Couldn't read a key: {payload}")
+                self.fetching = None
                 self.fetch_button.configure(state="normal")
+                self.show_result()
         except queue.Empty:
             pass
         self.root.after(100, self.poll_queue)
 
-    @staticmethod
-    def _set_field(entry: ctk.CTkEntry, value: str):
-        entry.delete(0, "end")
-        entry.insert(0, value)
+    def copy(self, value: str, label: str):
+        ui.copy_to_clipboard(self.root, value)
+        self.status_var.set(f"Copied the {label} to the clipboard.")
+        if self.result:
+            ui.record_activity(f"pubkey:{self.result['host']}", "key", f"Read public key from {self.result['host']}",
+                               f"{self.result['bits']}-bit RSA key · copied to clipboard")
 
-    def copy_field(self, entry: ctk.CTkEntry, label: str):
-        value = entry.get()
-        if not value:
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(value)
-        self.root.update()
-        self.status_var.set(f"Copied {label} to clipboard.")
+    def copy_both(self):
+        r = self.result
+        self.copy(f"Modulus: {r['modulus']}\nExponent: {r['exponent']}", "modulus and exponent")
+
+    # --- launcher hooks ---
+
+    def prefill(self, host=None, port=None, fetch=None, **_ignored):
+        if host:
+            self.host_entry.delete(0, "end")
+            self.host_entry.insert(0, host)
+        if port:
+            self.port_entry.delete(0, "end")
+            self.port_entry.insert(0, str(port))
+        if fetch:
+            self.start_fetch()
+
+    def status_summary(self):
+        if self.fetching:
+            return ("active", f"Connecting to {self.fetching[0]}")
+        if self.result:
+            return ("done", f"Key from {self.result['host']}")
+        return ("idle", "Idle")
 
 
 if __name__ == "__main__":
-    root = ctk.CTk()
-    set_window_icon(root)
-    app = AndroidTvPubkeyApp(root)
-    root.mainloop()
+    ui.run_standalone(AndroidTvPubkeyApp)
