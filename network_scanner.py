@@ -391,9 +391,11 @@ def _read_page(url: str, context: ssl.SSLContext):
         return status, resp.url, _decode_page(body, resp.headers.get_content_charset())
 
 
-def fetch_page_title(url: str) -> str:
-    """Returns the page's <title>; "" if it has none; "(no title, HTTP n)"
-    for an untitled error page; TITLE_UNREADABLE if it couldn't be fetched."""
+def fetch_page(url: str):
+    """Returns (status, title) for the page at url, following stub pages
+    that only forward elsewhere. title is "" if the page has none and
+    "(no title, HTTP n)" for an untitled error page; status is None (and
+    title TITLE_UNREADABLE) if the page couldn't be fetched at all."""
     context = _title_tls_context()
     status = None
     try:
@@ -402,15 +404,40 @@ def fetch_page_title(url: str) -> str:
             match = TITLE_RE.search(text)
             title = " ".join(html.unescape(match.group(1)).split()) if match else ""
             if title:
-                return title[:TITLE_MAX_LENGTH]
+                return status, title[:TITLE_MAX_LENGTH]
             target = next((m.group(1) for regex in REDIRECT_RES if (m := regex.search(text))), None)
             if not target:
                 break
             url = urllib.parse.urljoin(final_url, html.unescape(target))
     except (OSError, ValueError, http.client.HTTPException):
-        return TITLE_UNREADABLE
+        return None, TITLE_UNREADABLE
 
-    return f"(no title, HTTP {status})" if status and status >= 400 else ""
+    return status, (f"(no title, HTTP {status})" if status and status >= 400 else "")
+
+
+def fetch_page_title(url: str) -> str:
+    return fetch_page(url)[1]
+
+
+# A login prompt (401/403) is still the device's web page; any other error
+# status (e.g. a Chromecast's 404 on 8443) means there's no page to open.
+USABLE_PAGE_STATUSES = (401, 403)
+
+
+def probe_web_page(ip: str, ports: list):
+    """Tries each open web port's URL and returns (url, title) for the first
+    that serves a real page, or (None, None) if every one returns an error.
+    Plain http comes first: a device that wants https redirects there itself,
+    and going straight to https lands on a self-signed certificate warning
+    (or, on some devices, a different page than the one they meant to show)."""
+    unreadable = None
+    for url in web_url_candidates(ip, ports):
+        status, title = fetch_page(url)
+        if status is None:
+            unreadable = unreadable or url  # maybe TLS the browser can still open
+        elif status < 400 or status in USABLE_PAGE_STATUSES:
+            return url, title
+    return (unreadable, TITLE_UNREADABLE) if unreadable else (None, None)
 
 
 def resolve_web_servers(ips: list, gui_queue) -> None:
@@ -434,27 +461,41 @@ def resolve_web_servers(ips: list, gui_queue) -> None:
                 gui_queue.put(("field", (ip, "web", [port for port in ports if port in WEB_PORTS])))
                 gui_queue.put(("progress", ("Checking open ports", devices_done, total)))
 
-    # Read each detected page's <title> from the same URL double-clicking
-    # the row opens, so the table shows what that click leads to.
+    # Find the URL that actually serves each device's page - the one
+    # double-clicking the row opens - and read its <title> for the table.
     web_ports = {ip: [port for port in ports if port in WEB_PORTS] for ip, ports in open_ports.items()}
-    urls = {ip: build_web_url(ip, ports) for ip, ports in web_ports.items() if ports}
+    web_ports = {ip: ports for ip, ports in web_ports.items() if ports}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(fetch_page_title, url): ip for ip, url in urls.items()}
+        futures = {pool.submit(probe_web_page, ip, ports): ip for ip, ports in web_ports.items()}
         for completed, future in enumerate(as_completed(futures), start=1):
-            gui_queue.put(("field", (futures[future], "title", future.result())))
-            gui_queue.put(("progress", ("Reading web page titles", completed, len(urls))))
+            ip = futures[future]
+            url, title = future.result()
+            if url:
+                gui_queue.put(("field", (ip, "url", url)))
+                gui_queue.put(("field", (ip, "title", title)))
+            else:
+                gui_queue.put(("field", (ip, "web", [])))
+            gui_queue.put(("progress", ("Reading web pages", completed, len(web_ports))))
+
+
+WEB_URL_ORDER = ((80, "http://{ip}"), (443, "https://{ip}"), (8080, "http://{ip}:8080"), (8443, "https://{ip}:8443"))
+
+
+def web_url_candidates(ip: str, ports: list) -> list:
+    return [template.format(ip=ip) for port, template in WEB_URL_ORDER if port in ports]
 
 
 def build_web_url(ip: str, ports: list):
-    if 443 in ports:
-        return f"https://{ip}"
-    if 80 in ports:
-        return f"http://{ip}"
-    if 8443 in ports:
-        return f"https://{ip}:8443"
-    if 8080 in ports:
-        return f"http://{ip}:8080"
-    return None
+    candidates = web_url_candidates(ip, ports)
+    return candidates[0] if candidates else None
+
+
+def device_web_url(ip: str, device: dict):
+    """The URL the scan found serving this device's page (falling back to
+    the first open web port while that check is still running)."""
+    if not device or not device.get("web"):
+        return None
+    return device.get("url") or build_web_url(ip, device["web"])
 
 
 def lookup_vendor_online(mac: str) -> str:
@@ -638,8 +679,7 @@ class DeviceTable:
     """The device list: a canvas-drawn table (two-line rows with badges,
     which ttk's Treeview can't do), sortable by its column headings."""
 
-    COLUMNS = (("ip", "IP address", 0.0), ("device", "Device", 0.21), ("mac", "MAC address", 0.55),
-               ("web", "Web page", 0.78))
+    COLUMNS = (("ip", "IP address"), ("device", "Device"), ("mac", "MAC address"), ("web", "Web page"))
     ROW_HEIGHT = 44
     HEADER_HEIGHT = 34
 
@@ -687,9 +727,39 @@ class DeviceTable:
         family = mono_font(size).cget("family") if mono else FONT_FAMILY
         return (family, -round(self.s(size)), weight)
 
+    COLUMN_GAP = 28   # space between the widest value in a column and the next column
+    WEB_COLUMN = 150  # the most room a web-page pill gets
+
+    def web_label(self, device):
+        if not device["web"]:
+            return None
+        title = device["title"]
+        label = title if title and not title.startswith("(") else f"Port {device['web'][0]}"
+        return self.fit(label, self.s(self.WEB_COLUMN - 40), self.tk_font(11, "bold")) + " ↗"
+
     def column_x(self, width):
+        """The IP, MAC and web columns are as wide as the widest value
+        they're showing (or their heading) plus a gap; the device name gets
+        whatever is left."""
         left, right = self.s(44), width - self.s(14)
-        return {key: left + (right - left) * frac for key, _label, frac in self.COLUMNS}
+        gap = self.s(self.COLUMN_GAP)
+        heading = _measure_font(self.tk_font(11, "bold"))
+
+        def heading_width(label):
+            return heading.measure(ui.spaced(label)) + self.s(22)  # room for the sort chevron
+
+        devices = self.app.devices
+        ips = [ip for ip in self.rows if ip in devices]
+        mono_ip = _measure_font(self.tk_font(14, mono=True))
+        ip_width = max([mono_ip.measure(ip) for ip in ips] + [heading_width("IP address")]) + gap
+        mac_width = max(_measure_font(self.tk_font(13, mono=True)).measure("00:00:00:00:00:00"),
+                        heading_width("MAC address")) + gap
+        badge = _measure_font(self.tk_font(11, "bold"))
+        pills = [badge.measure(label) + self.s(16) for label in (self.web_label(devices[ip]) for ip in ips) if label]
+        web_width = min(max(pills + [heading_width("Web page")]), self.s(self.WEB_COLUMN))
+        web = right - web_width
+        mac = web - mac_width
+        return {"ip": left, "device": left + ip_width, "mac": mac, "web": web}
 
     def set_rows(self, ips):
         self.rows = ips
@@ -706,7 +776,7 @@ class DeviceTable:
         c.configure(height=height)
         xs = self.column_x(width)
         self.header_hits = []
-        for key, label, _frac in self.COLUMNS:
+        for key, label in self.COLUMNS:
             item = c.create_text(xs[key], height / 2, text=ui.spaced(label), anchor="w",
                                  fill=p.text_faint, font=self.tk_font(11, "bold"))
             x0, y0, x1, y1 = c.bbox(item)
@@ -757,7 +827,8 @@ class DeviceTable:
             name_y = mid - self.s(8) if secondary else mid
             badges = self.app.badges_for(ip)
             badge_room = sum(_measure_font(badge12).measure(text) + self.s(22) for text, _tone in badges)
-            room = xs["mac"] - xs["device"] - self.s(16) - badge_room
+            gap = self.s(self.COLUMN_GAP)
+            room = xs["mac"] - xs["device"] - gap - badge_room
             item = c.create_text(xs["device"], name_y, text=self.fit(primary, room, bold15),
                                  anchor="w", fill=p.text if (device["hostname"] or device["vendor"]) else p.text_muted,
                                  font=bold15)
@@ -765,15 +836,14 @@ class DeviceTable:
             for text, tone in badges:
                 x = self.pill(c, x, name_y, text, tone, badge12) + self.s(6)
             if secondary:
-                c.create_text(xs["device"], mid + self.s(8), text=self.fit(secondary, xs["mac"] - xs["device"] - self.s(16), small13),
+                c.create_text(xs["device"], mid + self.s(8), text=self.fit(secondary, xs["mac"] - xs["device"] - gap, small13),
                               anchor="w", fill=p.text_muted, font=small13)
 
             c.create_text(xs["mac"], mid, text=(device["mac"] or "").upper(), anchor="w", fill=p.text_muted, font=mono14)
 
-            if device["web"]:
-                title = device["title"]
-                label = title if title and not title.startswith("(") else f"Port {device['web'][0]}"
-                self.pill(c, xs["web"], mid, self.fit(label, self.s(130), badge12) + " ↗", "secondary", badge12)
+            label = self.web_label(device)
+            if label:
+                self.pill(c, xs["web"], mid, label, "secondary", badge12)
             else:
                 c.create_text(xs["web"], mid, text="—", anchor="w", fill=p.text_faint, font=small13)
 
@@ -1280,7 +1350,7 @@ class NetworkScannerApp:
             f"MAC address: {(device['mac'] or '—').upper()}",
             f"Open ports: {', '.join(str(p) for p in device['ports']) or 'none found'}",
         ]
-        url = build_web_url(ip, device["web"])
+        url = device_web_url(ip, device)
         if url:
             lines.append(f"Web page: {url}" + (f" ({device['title']})" if device["title"] and not device["title"].startswith("(") else ""))
         self.copy_to_clipboard("\n".join(lines), "device details")
@@ -1289,7 +1359,7 @@ class NetworkScannerApp:
 
     def open_web_page(self, ip: str):
         device = self.devices.get(ip)
-        url = build_web_url(ip, device["web"]) if device else None
+        url = device_web_url(ip, device)
         if url:
             webbrowser.open(url)
         else:
@@ -1335,7 +1405,7 @@ class NetworkScannerApp:
                     seen = self.first_seen(d["mac"])
                     writer.writerow([
                         ip, d["hostname"], d["vendor"], d["mac"].upper(), device_type(ip, d, self.gateway),
-                        build_web_url(ip, d["web"]) or "", d["title"] or "",
+                        device_web_url(ip, d) or "", d["title"] or "",
                         " ".join(str(p) for p in d["ports"]), "yes" if self.is_new(ip) else "",
                         time.strftime("%Y-%m-%d %H:%M", time.localtime(seen)) if seen else "",
                     ])
@@ -1488,7 +1558,7 @@ class NetworkScannerApp:
                 elif kind == "devices":
                     for ip, mac, is_self in payload:
                         self.devices[ip] = {"mac": mac, "hostname": "", "vendor": "", "web": [], "ports": [],
-                                            "title": None, "self": is_self}
+                                            "title": None, "url": None, "self": is_self}
                 elif kind == "field":
                     ip, field, value = payload
                     if ip in self.devices:
