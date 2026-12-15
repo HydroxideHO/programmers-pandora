@@ -1,5 +1,5 @@
 #define MyAppName "Programmer's Pandora"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppExe "pandora_home.exe"
 
 [Setup]

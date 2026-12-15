@@ -87,7 +87,7 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Programmer's Pandora",
         "CFBundleDisplayName": "Programmer's Pandora",
-        "CFBundleShortVersionString": "1.2.0",
+        "CFBundleShortVersionString": "1.3.0",
         "NSHighResolutionCapable": True,
         "NSHumanReadableCopyright": "MIT License",
     },
