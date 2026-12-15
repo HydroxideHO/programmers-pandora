@@ -1024,7 +1024,7 @@ class NetworkScannerApp:
         self.filter_entry.bind("<KeyRelease>", lambda e: self.search_var.set(self.filter_entry.get()))
         self.chip_row = ctk.CTkFrame(filters, fg_color="transparent")
         self.chip_row.pack(side="left", padx=(14, 0))
-        self.chip_signature = None
+        self.chip_buttons = {}
 
         # Table + detail panel
         body = ctk.CTkFrame(page, fg_color="transparent")
@@ -1160,17 +1160,17 @@ class NetworkScannerApp:
     def refresh_view(self):
         self.refresh_pending = False
         devices = self.devices
-        self.stat_labels["online"].configure(text=str(len(devices)))
-        self.stat_labels["web"].configure(text=str(sum(1 for d in devices.values() if d["web"])))
-        self.stat_labels["new"].configure(text=str(sum(1 for ip in devices if self.is_new(ip))))
-        self.stat_labels["gone"].configure(text=str(self.gone_count()))
+        ui.update(self.stat_labels["online"], text=str(len(devices)))
+        ui.update(self.stat_labels["web"], text=str(sum(1 for d in devices.values() if d["web"])))
+        ui.update(self.stat_labels["new"], text=str(sum(1 for ip in devices if self.is_new(ip))))
+        ui.update(self.stat_labels["gone"], text=str(self.gone_count()))
         self.refresh_chips()
 
         key = SORT_KEYS[self.sort_column]
         rows = sorted((ip for ip in devices if self.passes_filter(ip)),
                       key=lambda ip: key(ip, devices[ip]), reverse=self.sort_reverse)
         self.table.set_rows(rows)
-        self.export_button.configure(state="normal" if devices else "disabled")
+        ui.update(self.export_button, state="normal" if devices else "disabled")
         if self.selected_ip and self.selected_ip not in devices:
             self.selected_ip = None
         self.refresh_detail()
@@ -1193,22 +1193,25 @@ class NetworkScannerApp:
         if self.chip not in [key for key, _ in chips]:
             self.chip = "all"
 
-        signature = (tuple(chips), self.chip)
-        if signature == self.chip_signature:
-            return
-        self.chip_signature = signature
         p = palette
-        for child in self.chip_row.winfo_children():
-            child.destroy()
+        keys = [key for key, _ in chips]
+        if keys != list(self.chip_buttons):
+            # A different set of chips - rebuild the row. (Counts changing,
+            # or a different chip being picked, just updates them in place.)
+            for child in self.chip_row.winfo_children():
+                child.destroy()
+            self.chip_buttons = {}
+            for key, label in chips:
+                button = ctk.CTkButton(self.chip_row, text=label, height=24, width=0, corner_radius=12,
+                                       font=font(13, "bold"), command=lambda k=key: self.set_chip(k))
+                button.pack(side="left", padx=(0, 8))
+                self.chip_buttons[key] = button
         for key, label in chips:
             selected = key == self.chip
-            ctk.CTkButton(
-                self.chip_row, text=label, height=24, width=0, corner_radius=12, font=font(13, "bold"),
-                fg_color=p.accent if selected else p.surface_alt,
-                hover_color=p.accent_hover if selected else p.border,
-                text_color=p.on_accent if selected else p.text,
-                command=lambda k=key: self.set_chip(k),
-            ).pack(side="left", padx=(0, 8))
+            ui.update(self.chip_buttons[key], text=label,
+                      fg_color=p.accent if selected else p.surface_alt,
+                      hover_color=p.accent_hover if selected else p.border,
+                      text_color=p.on_accent if selected else p.text)
 
     def set_chip(self, key):
         self.chip = key

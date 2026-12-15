@@ -525,37 +525,53 @@ class WifiSpectrumViewApp:
 
     def refresh_list(self):
         p = palette
-        for widget in self.list_frame.winfo_children():
-            widget.destroy()
-
         band = self.band.get()
         entries = [n for n in self.networks if channel_to_freq(n["channel"])[1] == band]
         entries.sort(key=lambda n: n["signal"] or 0, reverse=True)
-        self.list_title.configure(text=ui.spaced(f"{band} GHz networks") + (f"\u2009\u2009·\u2009\u2009{len(entries)}" if entries else ""))
+        ui.update(self.list_title, text=ui.spaced(f"{band} GHz networks") + (f"\u2009\u2009·\u2009\u2009{len(entries)}" if entries else ""))
 
-        if not entries:
-            ctk.CTkLabel(
-                self.list_frame, text="Nothing yet - press Start." if not self.networks else f"No {band} GHz networks visible.",
-                font=font(13), text_color=p.text_faint, height=20,
-            ).pack(anchor="w", padx=10, pady=6)
-            return
-
-        for index, n in enumerate(entries):
-            if index:
-                ctk.CTkFrame(self.list_frame, fg_color=p.divider, height=1, corner_radius=0).pack(fill="x", padx=10)
-            row = ctk.CTkFrame(self.list_frame, fg_color="transparent", height=44)
-            row.pack(fill="x")
-            row.pack_propagate(False)
-            swatch = ctk.CTkFrame(row, fg_color=color_for_key(n["ssid"] + n["bssid"]), width=10, height=10, corner_radius=3)
-            swatch.place(x=10, rely=0.5, anchor="w")
+        rows = []
+        for n in entries:
             dbm = signal_to_dbm(n["signal"]) if n["signal"] is not None else None
-            ctk.CTkLabel(row, text=n["ssid"] or "(hidden network)", font=font(13, "bold"),
-                         text_color=p.text if n["ssid"] else p.text_muted, height=17, anchor="w").place(x=30, rely=0.3, anchor="w")
             detail = f"ch {n['channel']}" + (f"  ·  {dbm} dBm".replace("-", "−") if dbm is not None else "")
             if n["radio"]:
                 detail += f"  ·  {n['radio']}"
-            ctk.CTkLabel(row, text=detail, font=font(12), text_color=p.text_muted, height=16,
-                         anchor="w").place(x=30, rely=0.72, anchor="w")
+            rows.append((color_for_key(n["ssid"] + n["bssid"]), n["ssid"] or "(hidden network)",
+                         p.text if n["ssid"] else p.text_muted, detail))
+        empty = None if entries else ("Nothing yet - press Start." if not self.networks else f"No {band} GHz networks visible.")
+        if (rows, empty) == getattr(self, "_list_shown", None):
+            return
+        self._list_shown = (rows, empty)
+
+        # Rows are kept and relabelled between scans; only a change in how
+        # many networks there are adds or removes any (rebuilding the whole
+        # list every scan made it visibly repaint row by row).
+        widgets = getattr(self, "_list_rows", [])
+        if empty is not None or len(widgets) != len(rows):
+            for widget in self.list_frame.winfo_children():
+                widget.destroy()
+            widgets = []
+            if empty is not None:
+                ctk.CTkLabel(self.list_frame, text=empty, font=font(13), text_color=p.text_faint,
+                             height=20).pack(anchor="w", padx=10, pady=6)
+            for index in range(len(rows)):
+                if index:
+                    ctk.CTkFrame(self.list_frame, fg_color=p.divider, height=1, corner_radius=0).pack(fill="x", padx=10)
+                row = ctk.CTkFrame(self.list_frame, fg_color="transparent", height=44)
+                row.pack(fill="x")
+                row.pack_propagate(False)
+                swatch = ctk.CTkFrame(row, width=10, height=10, corner_radius=3)
+                swatch.place(x=10, rely=0.5, anchor="w")
+                name = ctk.CTkLabel(row, text="", font=font(13, "bold"), height=17, anchor="w")
+                name.place(x=30, rely=0.3, anchor="w")
+                info = ctk.CTkLabel(row, text="", font=font(12), text_color=p.text_muted, height=16, anchor="w")
+                info.place(x=30, rely=0.72, anchor="w")
+                widgets.append((swatch, name, info))
+            self._list_rows = widgets
+        for (swatch, name, info), (color, ssid, ssid_color, detail) in zip(widgets, rows):
+            ui.update(swatch, fg_color=color)
+            ui.update(name, text=ssid, text_color=ssid_color)
+            ui.update(info, text=detail)
 
     # --- chart drawing ---
 

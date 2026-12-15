@@ -119,7 +119,7 @@ GitHub Actions. Start the **Build macOS Release** workflow from the Actions
 tab, or with the GitHub CLI:
 
 ```
-gh workflow run build-macos.yml -f release_tag=v1.3.1
+gh workflow run build-macos.yml -f release_tag=v1.3.2
 ```
 
 It builds the app, then smoke-tests it on the Mac: it checks the app's

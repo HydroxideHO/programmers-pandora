@@ -118,9 +118,23 @@ def icon_label(parent, name, color, size, bg):
 
 
 def set_icon(label, name, color, size):
+    if getattr(label, "_icon_key", None) == (name, color, size):
+        return
     image = icon(name, color, size, label)
     label.configure(image=image)
     label.image = image
+    label._icon_key = (name, color, size)
+
+
+def update(widget, **options):
+    """configure() that only touches options whose value actually changed.
+    Every configure() makes a customtkinter widget redraw itself, so code
+    that refreshes on a timer goes through this to keep the UI still."""
+    state = widget.__dict__.setdefault("_ui_state", {})
+    changed = {key: value for key, value in options.items() if state.get(key, update) != value}
+    if changed:
+        widget.configure(**changed)
+        state.update(changed)
 
 
 class IconChip(ctk.CTkFrame):
@@ -555,8 +569,8 @@ class WatchPage:
                             title=f"Watched {self.target}")
 
     def set_state(self, tone, text):
-        self.state_dot.configure(text_color=tone_color(tone))
-        self.stat_values["state"].configure(text=text)
+        update(self.state_dot, text_color=tone_color(tone))
+        update(self.stat_values["state"], text=text)
 
     def write_log(self, line):
         stamp = time.strftime("%H:%M:%S")
@@ -567,7 +581,7 @@ class WatchPage:
 
     def tick(self):
         if self.started and (self.worker_thread is not None and self.worker_thread.is_alive()):
-            self.stat_values["elapsed"].configure(text=duration(time.time() - self.started))
+            update(self.stat_values["elapsed"], text=duration(time.time() - self.started))
         self.root.after(1000, self.tick)
 
     def show_result(self):
@@ -626,7 +640,7 @@ class WatchPage:
                 kind, payload = self.gui_queue.get_nowait()
                 if kind == "check":
                     self.checks += 1
-                    self.stat_values["checks"].configure(text=str(self.checks))
+                    update(self.stat_values["checks"], text=str(self.checks))
                     self.write_log(payload)
                 elif kind == "status":
                     self.write_log(payload)

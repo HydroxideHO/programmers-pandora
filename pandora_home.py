@@ -512,6 +512,7 @@ class PandoraHome:
             self.content, fg_color=p.bg, corner_radius=0,
             scrollbar_button_color=p.bg, scrollbar_button_hover_color=p.surface_alt,
         )
+        self.home.place(relx=0, rely=0, relwidth=1, relheight=1)
         column = ctk.CTkFrame(self.home, fg_color="transparent")
         column.pack(fill="both", expand=True, padx=(26, 18), pady=(18, 20))
 
@@ -667,18 +668,34 @@ class PandoraHome:
         return {"card": card, "dot": dot, "status": status, "tool": tool}
 
     def layout_cards(self, tools):
-        for entry_ in self.home_cards.values():
-            entry_["card"].grid_forget()
-        for index, tool in enumerate(tools):
-            row, col = divmod(index, HOME_COLUMNS)
+        # Only moves cards whose place actually changes: re-gridding a card
+        # makes it (and everything in it) redraw, and this runs every time
+        # the search box is cleared - i.e. on every page switch.
+        wanted = {tool["file"]: divmod(index, HOME_COLUMNS) for index, tool in enumerate(tools)}
+        for file, entry_ in self.home_cards.items():
+            spot = wanted.get(file)
+            if entry_.get("spot") == spot:
+                continue
+            entry_["spot"] = spot
+            if spot is None:
+                entry_["card"].grid_forget()
+                continue
+            row, col = spot
             pad_x = (0, 8) if col == 0 else (8, 0) if col == HOME_COLUMNS - 1 else 8
-            self.home_cards[tool["file"]]["card"].grid(row=row, column=col, sticky="nsew", padx=pad_x, pady=(0, 16))
+            entry_["card"].grid(row=row, column=col, sticky="nsew", padx=pad_x, pady=(0, 16))
 
     def refresh_recent(self):
         p = self.palette
+        entries = ui.load_activity()[:RECENT_ROWS]
+        now = time.time()
+        signature = [(e.get("icon"), e.get("title"), e.get("detail"), e.get("running"),
+                      ui.duration(now - e.get("started", now)) if e.get("running") else ui.ago(e.get("time", now), now))
+                     for e in entries]
+        if signature == getattr(self, "_recent_signature", None):
+            return
+        self._recent_signature = signature
         for child in self.recent_card.winfo_children():
             child.destroy()
-        entries = ui.load_activity()[:RECENT_ROWS]
         if not entries:
             ctk.CTkLabel(self.recent_card, text="Nothing yet - scans, monitors and keys you read show up here.",
                          font=font(13), text_color=p.text_faint, height=20).pack(anchor="w", padx=20, pady=14)
@@ -751,15 +768,15 @@ class PandoraHome:
         p = self.palette
         adapter = self.current_adapter()
         if adapter is None:
-            self.net_dot.configure(text_color=p.dot_idle)
-            self.net_name.configure(text="Not connected" if self.network_loaded else "Checking network…")
-            self.net_address.configure(text="")
+            ui.update(self.net_dot, text_color=p.dot_idle)
+            ui.update(self.net_name, text="Not connected" if self.network_loaded else "Checking network…")
+            ui.update(self.net_address, text="")
             return
-        self.net_dot.configure(text_color=p.success)
+        ui.update(self.net_dot, text_color=p.success)
         ui.set_icon(self.net_icon, "signal" if self.adapter_is_wifi(adapter) else "monitor", p.text, 17)
-        self.net_name.configure(text=self.adapter_title(adapter))
+        ui.update(self.net_name, text=self.adapter_title(adapter))
         ip, prefix = self.adapter_cidr(adapter).split("/")
-        self.net_address.configure(text=f"{ip} /{prefix}")
+        ui.update(self.net_address, text=f"{ip} /{prefix}")
 
     def open_network_menu(self, event):
         p = self.palette
@@ -800,46 +817,47 @@ class PandoraHome:
         wlan = self.network_state["wlan"]
         stats = self.hero_stats
         if adapter is None:
-            self.hero_title.configure(text="Not connected" if self.network_loaded else "Checking…")
-            self.hero_subtitle.configure(text="")
+            ui.update(self.hero_title, text="Not connected" if self.network_loaded else "Checking…")
+            ui.update(self.hero_subtitle, text="")
             for value in stats.values():
-                value.configure(text="—")
+                ui.update(value, text="—")
             ui.set_icon(self.hero_signal_icon, "signal", p.surface, 17)
         else:
             is_wifi = self.adapter_is_wifi(adapter)
-            self.hero_title.configure(text=self.adapter_title(adapter))
+            ui.update(self.hero_title, text=self.adapter_title(adapter))
             description = (wlan.get("description") if is_wifi else None) or adapter.get("description") or ""
-            self.hero_subtitle.configure(text=f"on {description}" if description else "")
-            stats["ip"].configure(text=self.adapter_cidr(adapter))
-            stats["gateway"].configure(text=adapter.get("gateway") or "—")
+            ui.update(self.hero_subtitle, text=f"on {description}" if description else "")
+            ui.update(stats["ip"], text=self.adapter_cidr(adapter))
+            ui.update(stats["gateway"], text=adapter.get("gateway") or "—")
             if is_wifi and wlan.get("dbm") is not None:
-                stats["signal"].configure(text=f"{wlan['dbm']} dBm {signal_quality(wlan['dbm'])}".replace("-", "−"))
+                ui.update(stats["signal"], text=f"{wlan['dbm']} dBm {signal_quality(wlan['dbm'])}".replace("-", "−"))
                 quality_color = p.success if wlan["dbm"] >= -67 else p.accent_text if wlan["dbm"] >= -75 else p.danger
                 ui.set_icon(self.hero_signal_icon, "signal", quality_color, 17)
             else:
-                stats["signal"].configure(text="Wired" if not is_wifi else "—")
+                ui.update(stats["signal"], text="Wired" if not is_wifi else "—")
                 ui.set_icon(self.hero_signal_icon, "signal", p.surface, 17)
             if is_wifi and wlan.get("channel"):
                 band = wlan.get("band") or ""
-                stats["channel"].configure(text=f"{wlan['channel']} · {band}" if band else str(wlan["channel"]))
+                ui.update(stats["channel"], text=f"{wlan['channel']} · {band}" if band else str(wlan["channel"]))
             else:
-                stats["channel"].configure(text="—")
+                ui.update(stats["channel"], text="—")
 
         record = network_scanner.last_scan(self.scan_target(adapter)) if adapter else None
         if record:
-            self.hero_last_scan.configure(text=f"Last scan · {ui.ago(record['time'])}")
-            self.hero_count.configure(text=f"{len(record['devices'])} devices")
+            ui.update(self.hero_last_scan, text=f"Last scan · {ui.ago(record['time'])}")
+            ui.update(self.hero_count, text=f"{len(record['devices'])} devices")
             new = len(record.get("new", []))
             if new:
-                self.hero_new.configure(text=f"{new} new")
-                self.hero_new.pack(side="left", padx=(10, 0), pady=(4, 0))
+                ui.update(self.hero_new, text=f"{new} new")
+                if not self.hero_new.winfo_manager():
+                    self.hero_new.pack(side="left", padx=(10, 0), pady=(4, 0))
             else:
                 self.hero_new.pack_forget()
         else:
-            self.hero_last_scan.configure(text="Not scanned yet")
-            self.hero_count.configure(text="— devices")
+            ui.update(self.hero_last_scan, text="Not scanned yet")
+            ui.update(self.hero_count, text="— devices")
             self.hero_new.pack_forget()
-        self.scan_button.configure(state="normal" if adapter else "disabled")
+        ui.update(self.scan_button, state="normal" if adapter else "disabled")
 
     def scan_current_network(self):
         adapter = self.current_adapter()
@@ -858,8 +876,9 @@ class PandoraHome:
         # Unfocus first: customtkinter only shows a placeholder in an entry
         # that isn't being typed in.
         self.root.focus_set()
-        self.search_entry.delete(0, tk.END)
-        self.search_entry.configure(placeholder_text=self.search_placeholder())
+        if self.search_entry.get():
+            self.search_entry.delete(0, tk.END)
+        ui.update(self.search_entry, placeholder_text=self.search_placeholder())
         self.layout_cards(self.tools)
 
     def clear_search(self):
@@ -910,12 +929,16 @@ class PandoraHome:
         for nav_key, item in self.nav_items.items():
             item["set_selected"](nav_key == key)
 
+    @staticmethod
+    def raise_page(widget):
+        # Pages stay placed on top of each other and are switched by raising
+        # one above the rest. Hiding and re-showing (place_forget/place)
+        # makes every customtkinter widget on the page redraw on the way back,
+        # which shows as the page painting itself in piece by piece.
+        getattr(widget, "_parent_frame", widget).tkraise()  # a scrollable frame's outer frame
+
     def hide_current(self):
         self.loading.place_forget()
-        if self.current == "home":
-            self.home.place_forget()
-        elif self.current in self.pages and self.pages[self.current].frame is not None:
-            self.pages[self.current].frame.place_forget()
 
     def show_home(self):
         if self.current == "home":
@@ -923,7 +946,7 @@ class PandoraHome:
         self.hide_current()
         self.current = "home"
         self.select_nav("home")
-        self.home.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.raise_page(self.home)
         self.refresh_hero()
         self.refresh_recent()
         self.reset_search()
@@ -939,9 +962,10 @@ class PandoraHome:
                 # scanner lists network adapters) - show that it's coming.
                 self.loading_label.configure(text=f"Opening {page.tool['name']}…")
                 self.loading.place(relx=0, rely=0, relwidth=1, relheight=1)
+                self.loading.tkraise()
                 self.root.after(30, lambda: self.build_page(page))
             else:
-                page.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
+                self.raise_page(page.frame)
             self.reset_search()
         if page.app is not None and page.pending_options:
             self.apply_options(page)
@@ -984,9 +1008,11 @@ class PandoraHome:
             self.build_error(page, traceback.format_exc())
 
         self.loading.place_forget()
+        page.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
         if self.current == page.tool["file"]:
-            page.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
             self.reset_search()
+        else:
+            page.frame.lower()  # opened something else while this was building
         if page.app is not None and page.pending_options:
             self.apply_options(page)
 
@@ -1036,9 +1062,9 @@ class PandoraHome:
         for file, page in self.pages.items():
             tone, text = self.tool_status(page)
             card = self.home_cards[file]
-            card["dot"].configure(text_color=ui.tone_color(tone))
-            card["status"].configure(text=text, text_color=p.text_soft if tone != "idle" or text != "Idle" else p.text_faint)
-            self.nav_items[file]["dot"].configure(text="●" if tone == "active" else "")
+            ui.update(card["dot"], text_color=ui.tone_color(tone))
+            ui.update(card["status"], text=text, text_color=p.text_soft if tone != "idle" or text != "Idle" else p.text_faint)
+            ui.update(self.nav_items[file]["dot"], text="●" if tone == "active" else "")
         if self.update_note:
             self.show_update_state(self.update_note[1])
             self.update_note = None

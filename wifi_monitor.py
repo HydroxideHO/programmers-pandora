@@ -296,15 +296,16 @@ class WifiMonitorApp:
         self.history.append(dbm)
         del self.history[:-HISTORY_POINTS]
 
-        self.ssid_label.configure(text=(info.get("ssid") or "Wi-Fi") if connected else "Not connected")
+        ui.update(self.ssid_label, text=(info.get("ssid") or "Wi-Fi") if connected else "Not connected")
         description = info.get("description") or ""
-        self.adapter_label.configure(text=f"on {description}" if connected and description else "")
-        self.dbm_label.configure(text=str(dbm).replace("-", "−") if dbm is not None else "—")
+        ui.update(self.adapter_label, text=f"on {description}" if connected and description else "")
+        ui.update(self.dbm_label, text=str(dbm).replace("-", "−") if dbm is not None else "—")
         label, tone = quality(dbm)
         if label:
             fill = {"active": p.secondary_soft, "done": p.accent_soft, "error": p.accent_soft}[tone]
-            self.quality_badge.configure(text=f"\u2002{label}\u2002", fg_color=fill, text_color=ui.tone_color(tone))
-            self.quality_badge.pack(side="left", padx=(14, 0), pady=(14, 0))
+            ui.update(self.quality_badge, text=f"\u2002{label}\u2002", fg_color=fill, text_color=ui.tone_color(tone))
+            if not self.quality_badge.winfo_manager():
+                self.quality_badge.pack(side="left", padx=(14, 0), pady=(14, 0))
         else:
             self.quality_badge.pack_forget()
 
@@ -317,7 +318,7 @@ class WifiMonitorApp:
             "state": (info.get("state") or "—").capitalize(),
         }
         for key, value in values.items():
-            self.tiles[key].configure(text=value)
+            ui.update(self.tiles[key], text=value)
         self.draw_chart()
 
     def draw_chart(self):

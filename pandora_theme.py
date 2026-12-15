@@ -131,7 +131,7 @@ def set_window_icon(window, tool: str = None):
 
 ctk.set_default_color_theme("blue")
 
-APP_VERSION = "1.3.1"  # keep in step with installer/ProgrammersPandora.iss and the macOS spec
+APP_VERSION = "1.3.2"  # keep in step with installer/ProgrammersPandora.iss and the macOS spec
 FONT_FAMILY = "Helvetica Neue" if IS_MAC else "Segoe UI"
 MONO_CANDIDATES = ("SF Mono", "Menlo") if IS_MAC else ("Cascadia Mono", "Consolas")
 
