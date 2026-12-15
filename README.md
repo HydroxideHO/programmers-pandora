@@ -40,10 +40,20 @@ version needs Python installed.
 `%LocalAppData%\Programmer's Pandora` with a Start Menu shortcut, and upgrades
 an existing install in place.
 
-**macOS:** unzip `ProgrammersPandora-mac.zip` and open
-`Programmer's Pandora.app`. The app isn't notarized, so the first launch needs
-**Right-click → Open**, or on newer macOS, **System Settings → Privacy &
-Security → Open Anyway**.
+**macOS:** unzip `ProgrammersPandora-mac.zip` and drag
+`Programmer's Pandora.app` into **Applications**. The app isn't notarized by
+Apple, so macOS blocks the first launch. The quickest fix is to paste this
+into **Terminal** once (it removes the "downloaded from the internet" flag
+macOS checks):
+
+```
+xattr -dr com.apple.quarantine "/Applications/Programmer's Pandora.app"
+```
+
+Then open the app as normal. This also fixes a "damaged and can't be opened"
+message. Or, without Terminal: open the app once, then go to **System Settings
+→ Privacy & Security** and click **Open Anyway** (on older macOS,
+**Right-click → Open** works instead).
 
 ### macOS differences
 
